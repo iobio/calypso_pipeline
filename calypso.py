@@ -703,6 +703,7 @@ def main():
   print('cd $WORKINGPATH', file = tsv_file)
   print('GENERATE_TSV=', root_path, '/generate_annotation_tsv.py', sep = '', file = tsv_file)
   print('GENERATE_HGVS_TSV=', root_path, '/generate_hgvs_annotation_tsv.py', sep = '', file = tsv_file)
+  print('GENERATE_PROTEIN_EFFECTS_TSV=', root_path, '/generate_protein_effects_tsv.py', sep = '', file = tsv_file)
   print('GENERATE_VARIANT_QUALITY_TSV=', root_path, '/generate_variant_quality_tsv.py', sep = '', file = tsv_file)
   print('MOSAIC_JSON=', args.mosaic_json, sep = '', file = tsv_file)
   print('INPUT_TOML=', args.toml, sep = '', file = tsv_file)
@@ -743,6 +744,12 @@ def main():
         warning('Skipping resource ' + str(resource) + ' as all of its annotations are missing')
       else:
         tsv_files.append(generate_annotation_tsv(tsv_file, resource, reference, skip_uids))
+
+  # The structured MANE protein effects (transcript, residue, amino acids) used to find variants with the same protein
+  # change (Mosaic #7263). GRCh38 only, as MANE is GRCh38 only. The tsv is not added to tsv_files: it is not an
+  # annotation upload, and it will be uploaded once Mosaic's protein effects upload endpoint exists
+  if reference == 'GRCh38':
+    generate_protein_effects_tsv(tsv_file, resource_info['toolsPath'])
 
   # Generate a single SV / CNV tsv. No tsv is generated if there are no annotations, so it is only uploaded if it exists
   sv_tsv = 'SV_SVAF.tsv'
@@ -1451,11 +1458,14 @@ def annotate_vcf(resource_info, bash_file, chr_format, threads, samples):
       sample_list += samples[sample]['vcf_sample_name'] + ','
   sample_list = sample_list.rstrip(',')
 
-  # Generate the list of annotations to be output from VEP
-  annotation_string = ''
-  for annotation in resource_info['resources']['vep']['fields']:
-    annotation_string += annotation + ','
-  annotation_string = annotation_string.rstrip(',')
+  # Generate the list of annotations to be output from VEP. On GRCh38, the fields needed for the MANE protein effects tsv
+  # are appended after the resource json's own fields, so the positions of existing CSQ fields don't change
+  vep_fields = list(resource_info['resources']['vep']['fields'])
+  vep_options = list(resource_info['resources']['vep'].get('options', []))
+  if resource_info['reference'] == 'GRCh38':
+    vep_fields += [field for field in PROTEIN_EFFECT_VEP_FIELDS if field not in vep_fields]
+    vep_options += [option for option in PROTEIN_EFFECT_VEP_OPTIONS if option not in vep_options]
+  annotation_string = ','.join(vep_fields)
 
   # Print out status messages
   print('# Normalize, subset, and annotate original VCF', file = bash_file)
@@ -1516,10 +1526,9 @@ def annotate_vcf(resource_info, bash_file, chr_format, threads, samples):
     print('    --format vcf \\', file = bash_file)
     print('    --force_overwrite \\', file = bash_file)
 
-    # Add additional options defined in the resource json
-    if 'options' in resource_info['resources']['vep']:
-      for vep_option in resource_info['resources']['vep']['options']:
-        print('    ', vep_option, ' \\', sep = '', file = bash_file)
+    # Add additional options defined in the resource json, plus those needed for the protein effects on GRCh38
+    for vep_option in vep_options:
+      print('    ', vep_option, ' \\', sep = '', file = bash_file)
 
     # Include all plugins
     if 'active_plugins' in resource_info['resources']['vep']:
@@ -1812,6 +1821,17 @@ def generate_hgvs_tsv(bash_file, reference):
   print('-m $MOSAIC_JSON ', end = '', file = bash_file)
   print('-s $TOOLPATH ', end = '', file = bash_file)
   print('-t $INPUT_TOML ', file = bash_file)
+  print('echo "complete"', file = bash_file)
+
+# Call the command to extract the MANE protein effects
+def generate_protein_effects_tsv(bash_file, tools_path):
+  print(file = bash_file)
+  print('# Resource: MANE protein effects', sep = '', file = bash_file)
+  print('echo -n "Creating tsv file for MANE protein effects..."', sep = '', file = bash_file)
+  print('python3 $GENERATE_PROTEIN_EFFECTS_TSV ', end = '', file = bash_file)
+  print('-i $FILTEREDVCF ', end = '', file = bash_file)
+  print('-o $WORKINGPATH/protein_effects.tsv', end = '', file = bash_file)
+  print(' -s $TOOLPATH' if tools_path else '', file = bash_file)
   print('echo "complete"', file = bash_file)
 
 # Call the command to extract the variant quality values
@@ -2207,6 +2227,13 @@ date = str(date.today())
 
 # Store the allowed references that can be specified on the command line
 allowed_references = ['GRCh37', 'GRCh38']
+
+# The VEP fields and options needed for the MANE protein effects tsv (generate_protein_effects_tsv.py), added to the VEP
+# call on GRCh38 when the resource json doesn't already include them. --mane adds MANE_SELECT and MANE_PLUS_CLINICAL,
+# --protein adds ENSP, --transcript_version adds the version to Feature (residue numbers can change between versions),
+# and --hgvs adds HGVSc and HGVSp. Protein_position, Amino_acids and Codons are standard VEP output
+PROTEIN_EFFECT_VEP_FIELDS = ['Consequence', 'Feature', 'ENSP', 'MANE_SELECT', 'MANE_PLUS_CLINICAL', 'Protein_position', 'Amino_acids', 'Codons', 'HGVSc', 'HGVSp']
+PROTEIN_EFFECT_VEP_OPTIONS = ['--mane', '--protein', '--transcript_version', '--hgvs']
 
 # The version of exomiser and the exomiser data release to use, and the Mosaic annotation version the exomiser
 # results are uploaded to
