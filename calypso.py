@@ -1658,7 +1658,7 @@ def filter_sv_vcf(sv_output_file, working_directory, resource_info, sv_vcf, cnv_
 
   # Add the queue information if requested
   if use_queue:
-    queue_header(sv_output_file, '10:00:00', 1)
+    queue_header(sv_output_file, '10:00:00', 1, '64G')
   print('set -eou pipefail', file = sv_output_file)
   print(file = sv_output_file)
 
@@ -1782,10 +1782,10 @@ def write_vcf_merge(script, description, inputs, output_variable, proband, files
   print(file = script)
 
 # Write the slurm header for a script
-def queue_header(script, time, cpus):
+def queue_header(script, time, cpus, mem = '8G'):
   print('#! /bin/bash', file = script)
   print('#SBATCH --time=', time, sep = '', file = script)
-  print('#SBATCH --mem=8G', file = script)
+  print('#SBATCH --mem=', mem, sep = '', file = script)
   print('#SBATCH --cpus-per-task=', cpus, sep = '', file = script)
   print('#SBATCH --account=marth-rw', file = script)
   print('#SBATCH --partition=marth-rw', file = script)
