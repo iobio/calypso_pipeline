@@ -190,6 +190,7 @@ def main():
 
   # Close the output tsv file
   outputFile.close()
+  remove_if_empty('hgvs.tsv')
 
 # Input options
 def parse_command_line():
@@ -227,6 +228,15 @@ def updateFields(fields, value):
   # Append the value and return
   fields.append(value)
   return fields
+
+# Delete a tsv that has no records (only a header line), so that empty tsvs are never uploaded to Mosaic
+def remove_if_empty(tsv):
+  with open(tsv, 'r') as tsv_file:
+    tsv_file.readline()
+    has_records = tsv_file.readline() != ''
+  if not has_records:
+    os.remove(tsv)
+    print('No records were written to ', tsv, ', so it has been removed', sep = '')
 
 # If the script fails, provide an error message and exit
 def fail(message):

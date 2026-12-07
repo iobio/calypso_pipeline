@@ -83,12 +83,15 @@ def main():
     if family_quality:
       print('\t'.join(fields[0:5]), '\tPass', sep = '', file = family_output_file)
 
-  # Close the output tsv file
+  # Close the output tsv files, and remove any that have no records
   vq_output_file.close()
+  remove_if_empty('variant_quality.tsv')
   if args.parents:
     trio_output_file.close()
+    remove_if_empty('trio_quality.tsv')
   if args.family:
     family_output_file.close()
+    remove_if_empty('family_quality.tsv')
 
 # Input options
 def parseCommandLine():
@@ -133,6 +136,15 @@ def updateFields(fields, value):
   # Append the value and return
   fields.append(value)
   return fields
+
+# Delete a tsv that has no records (only a header line), so that empty tsvs are never uploaded to Mosaic
+def remove_if_empty(tsv):
+  with open(tsv, 'r') as tsv_file:
+    tsv_file.readline()
+    has_records = tsv_file.readline() != ''
+  if not has_records:
+    os.remove(tsv)
+    print('No records were written to ', tsv, ', so it has been removed', sep = '')
 
 # If the script fails, provide an error message and exit
 def fail(message):

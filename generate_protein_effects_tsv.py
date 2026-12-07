@@ -1,4 +1,5 @@
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -22,6 +23,10 @@ def main():
 
   # Parse the command line
   args = parse_command_line()
+
+  # Remove any output from a previous run, so a stale tsv is never left behind if no tsv is written
+  if os.path.exists(args.output_tsv):
+    os.remove(args.output_tsv)
 
   # Define the executable bcftools command
   if args.tools_directory:
@@ -81,7 +86,12 @@ def main():
         ]), file = output)
         rows += 1
 
-  print(str(rows) + ' MANE protein effects written to ' + args.output_tsv)
+  # Remove the tsv if no variants had MANE protein effects
+  if rows == 0:
+    os.remove(args.output_tsv)
+    print('No MANE protein effects were found, so no tsv was written')
+  else:
+    print(str(rows) + ' MANE protein effects written to ' + args.output_tsv)
 
 # Input options
 def parse_command_line():

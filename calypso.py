@@ -790,9 +790,7 @@ def main():
     print(file = upload_file)
     print('# Upload SV / CNV annotations', file = upload_file)
     print('SV_TSV=$WORKINGPATH/', sv_tsv, sep = '', file = upload_file)
-    print('if [[ -f $SV_TSV ]]; then', file = upload_file)
-    print('  python3 $UPLOAD_SCRIPT -a $API_CLIENT -c $CONFIG -p ', annotation_project_id, ' -t $SV_TSV', sep = '', file = upload_file)
-    print('fi', file = upload_file)
+    write_upload_if_exists(upload_file, '$SV_TSV', annotation_project_id, sv_tsv)
 
     # If no variant filters json was provided, provide a warning that no filters will be created
     if not args.sv_filters_json:
@@ -1286,22 +1284,26 @@ def write_annotation_tsv_commands(tsv_file, mosaic_info, missing_uids, private_r
   return tsv_files
 
 # Write the commands to upload the annotation tsvs. Semi-public annotations (variant quality) are posted to the case
-# project, all others are posted to the annotation project. The script must define $API_CLIENT, $CONFIG and $WORKINGPATH
+# project, all others are posted to the annotation project. The tsv generators do not write a tsv if there are no
+# annotations, so each tsv is only uploaded if it exists. The script must define $API_CLIENT, $CONFIG and $WORKINGPATH
 def write_annotation_upload_commands(upload_file, tsv_files, annotation_project_id, project_id):
   print(file = upload_file)
   print('UPLOAD_SCRIPT=$API_CLIENT/variant_annotations/upload_annotations.py', sep = '', file = upload_file)
   for tsv in tsv_files:
+    upload_project_id = project_id if tsv == 'variant_quality.tsv' else annotation_project_id
     print(file = upload_file)
     print('# Upload ', tsv, ' annotations', sep = '', file = upload_file)
     print('TSV=$WORKINGPATH/', tsv, sep = '', file = upload_file)
-    print('python3 $UPLOAD_SCRIPT ', end = '', file = upload_file)
-    print('-a $API_CLIENT ', end = '', file = upload_file)
-    print('-c $CONFIG ', end = '', file = upload_file)
-    if tsv == 'variant_quality.tsv':
-      print('-p ', project_id, ' ', sep = '', end = '', file = upload_file)
-    else:
-      print('-p ', annotation_project_id, ' ', sep = '', end = '', file = upload_file)
-    print('-t $TSV', sep = '', file = upload_file)
+    write_upload_if_exists(upload_file, '$TSV', upload_project_id, tsv)
+
+# Write the command to upload a tsv to Mosaic if the tsv exists, otherwise report that it was skipped. The script must
+# define $UPLOAD_SCRIPT, $API_CLIENT and $CONFIG
+def write_upload_if_exists(script, tsv, project_id, description):
+  print('if [[ -f ', tsv, ' ]]; then', sep = '', file = script)
+  print('  python3 $UPLOAD_SCRIPT -a $API_CLIENT -c $CONFIG -p ', project_id, ' -t ', tsv, sep = '', file = script)
+  print('else', file = script)
+  print('  echo "No ', description, ' annotations to upload"', sep = '', file = script)
+  print('fi', file = script)
 
 
 
@@ -2024,9 +2026,7 @@ def project_variants_pipeline(args, root_path, project, api_store, reference, re
     print(file = upload_file)
     print('# Upload SV / CNV annotations', file = upload_file)
     print('SV_TSV=$WORKINGPATH/', sv_tsv, sep = '', file = upload_file)
-    print('if [[ -f $SV_TSV ]]; then', file = upload_file)
-    print('  python3 $UPLOAD_SCRIPT -a $API_CLIENT -c $CONFIG -p ', annotation_project_id, ' -t $SV_TSV', sep = '', file = upload_file)
-    print('fi', file = upload_file)
+    write_upload_if_exists(upload_file, '$SV_TSV', annotation_project_id, sv_tsv)
   upload_file.close()
   os.popen('chmod +x ' + str(upload_filename)).read()
 
@@ -2485,11 +2485,7 @@ def exomiser_annotations(calypso_dir, working_dir, api_client, client_config, pr
   for run in runs:
     print(file = script)
     print('# Upload exomiser annotations: ', run['description'], sep = '', file = script)
-    print('python3 $UPLOAD_SCRIPT ', end = '', file = script)
-    print('-a $API_CLIENT ', end = '', file = script)
-    print('-c $CONFIG ', end = '', file = script)
-    print('-p ', str(project_id), ' ', sep = '', end = '', file = script)
-    print('-t $WORKING_PATH/', run['tsv'], sep = '', file = script)
+    write_upload_if_exists(script, '$WORKING_PATH/' + str(run['tsv']), project_id, run['tsv'])
 
   # Close the exomiser script and make it executable
   script.close()

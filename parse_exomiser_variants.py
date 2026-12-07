@@ -1,6 +1,7 @@
 from os.path import exists
 
 import argparse
+import os
 
 # Parse an Exomiser variants.tsv file into a tsv that can be uploaded to Mosaic. The Exomiser annotations are
 # semi-public annotations that already exist in Mosaic: their values are specific to the project they are
@@ -66,6 +67,9 @@ def main():
         values[moi_index] = ','.join(variants[variant]['moi'])
       print('\t'.join(variant), '\t'.join(values), sep = '\t', file = output_file)
 
+  # Remove the tsv if there were no variants
+  remove_if_empty(args.output)
+
 # Input options
 def parse_command_line():
   parser = argparse.ArgumentParser(description='Process the command line')
@@ -105,6 +109,15 @@ def get_variant(fields, columns):
     alt = '*' if alt == 'N' else alt
 
   return (chrom, start, end, ref, alt)
+
+# Delete a tsv that has no records (only a header line), so that empty tsvs are never uploaded to Mosaic
+def remove_if_empty(tsv):
+  with open(tsv, 'r') as tsv_file:
+    tsv_file.readline()
+    has_records = tsv_file.readline() != ''
+  if not has_records:
+    os.remove(tsv)
+    print('No records were written to ', tsv, ', so it has been removed', sep = '')
 
 # If the script fails, provide an error message and exit
 def fail(message):

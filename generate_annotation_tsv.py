@@ -47,8 +47,9 @@ def main():
   # Parse the vcf file, check the annotations and generate a tsv file for upload to Mosaic
   process_vcf(bcftools, args.input_vcf, annotations, output_file)
 
-  # Close the output tsv file
+  # Close the output tsv file, and remove it if no variants had annotations
   output_file.close()
+  remove_if_empty(args.output_tsv)
 
 # Input options
 def parseCommandLine():
@@ -142,6 +143,15 @@ def updateCoords(chrom, pos):
 
   # Return the updated values
   return chrom, pos
+
+# Delete a tsv that has no records (only a header line), so that empty tsvs are never uploaded to Mosaic
+def remove_if_empty(tsv):
+  with open(tsv, 'r') as tsv_file:
+    tsv_file.readline()
+    has_records = tsv_file.readline() != ''
+  if not has_records:
+    os.remove(tsv)
+    print('No records were written to ', tsv, ', so it has been removed', sep = '')
 
 # If the script fails, provide an error message and exit
 def fail(message):
