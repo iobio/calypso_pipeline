@@ -70,11 +70,11 @@ def main():
   # Define the tools to be used by Calypso
   resource_info = calypso_tools(resource_info, args.verbose_output)
 
-  # Define paths to be used by Calypso. Runs using only the project variants use their own directory, so they don't
-  # overwrite the files of a standard run
+  # Define paths to be used by Calypso. Runs using only the project variants use their own directory, named with the
+  # project id (after any user supplied prefix), so they don't overwrite the files of a standard run or of another project
   directory_prefix = args.directory_prefix
-  if args.only_use_project_variants and not directory_prefix:
-    directory_prefix = 'project_variants'
+  if args.only_use_project_variants:
+    directory_prefix = (str(directory_prefix) + '_' if directory_prefix else '') + 'p' + str(args.project_id) + '_project_variants'
   set_working_directory(resource_info['version'], directory_prefix)
   set_script_identifier(args.project_id)
 
