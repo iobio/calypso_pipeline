@@ -1443,16 +1443,18 @@ def open_script(working_directory, number, name):
   # Return the file
   return filename, script
 
-# Write all the resource file information to the bash file for the script to use
-def bash_resources(use_queue, resource_info, working_directory, bash_file, vcf, chr_format, ped, lua_filename, toml_filename):
+# Write all the resource file information to the bash file for the script to use. If write_header is False, the queue
+# information and shell options are not written (e.g. as they have already been written to the script)
+def bash_resources(use_queue, resource_info, working_directory, bash_file, vcf, chr_format, ped, lua_filename, toml_filename, write_header = True):
 
   # Add the queue information if requested
-  if use_queue:
-    queue_header(bash_file, '72:00:00', 4)
+  if write_header:
+    if use_queue:
+      queue_header(bash_file, '72:00:00', 4)
 
-  # Initial information
-  print('set -eou pipefail', file = bash_file)
-  print(file = bash_file)
+    # Initial information
+    print('set -eou pipefail', file = bash_file)
+    print(file = bash_file)
 
   # Define the tools to use
   print('# Define the tools to use while executing the Calypso pipeline', file = bash_file)
@@ -1889,11 +1891,12 @@ def queue_header(script, time, cpus, mem = '8G'):
 # from the project, converted into a SNV / Indel vcf and an SV vcf (only if the project has variants of that kind), and
 # annotated with the standard annotation pipelines. No filtering is performed, and tsvs of the annotations are generated
 # and uploaded to Mosaic. The variants themselves are already in the project, so are not uploaded, and no variant filters
-# or exomiser steps are applied. The following scripts are generated:
-#   01: annotate the SNVs / Indels (if the project has any)
-#   02: annotate the SVs / CNVs (if the project has any)
-#   03: generate the annotation tsvs
-#   04: upload the annotation tsvs to Mosaic
+# or exomiser steps are applied. This mode is intended for projects with few variants, so a single script is generated
+# that runs the following steps in order, stopping if any step fails:
+#   1. annotate the SNVs / Indels (if the project has any)
+#   2. annotate the SVs / CNVs (if the project has any)
+#   3. generate the annotation tsvs
+#   4. upload the annotation tsvs to Mosaic
 def project_variants_pipeline(args, root_path, project, api_store, reference, resource_info):
   print('Annotating the variants in Mosaic project ', args.project_id, sep = '')
 
@@ -1934,101 +1937,105 @@ def project_variants_pipeline(args, root_path, project, api_store, reference, re
     if not short_vcf:
       project_annotations, public_annotations = sv_project_annotations, sv_public_annotations
 
-  # Generate the script to annotate the SNVs / Indels. The vcf uses the chromosome format of the reference ("chr1" for
-  # GRCh38, "1" for GRCh37), so no chromosome renaming is needed. The vcf has no genotypes, so is annotated as sites only
+  # Generate a single script to run all the steps. Each step is only run once the previous steps have completed: the
+  # script exits on the first error (set -eou pipefail), and the output of each annotation step is checked before the
+  # next step starts. The steps are numbered in the order they are run, and only the required steps are included
+  steps = []
+  if short_vcf:
+    steps.append('Annotate the SNVs / Indels')
+  if sv_vcf:
+    steps.append('Annotate the SVs / CNVs')
+  steps.append('Generate the annotation tsvs')
+  steps.append('Upload the annotation tsvs to Mosaic')
+  script_name, script = open_script(working_directory, 1, 'calypso_project_variants_pipeline')
+
+  # svafotate requires 64GB of memory. The queue header includes the bash shebang
+  if args.queue:
+    queue_header(script, '24:00:00', 4, '64G' if sv_vcf else '8G')
+  else:
+    print('#! /bin/bash', file = script)
+    print(file = script)
+  print('set -eou pipefail', file = script)
+  print(file = script)
+
+  # If any command fails, report the step that failed before exiting
+  print('# Report the step that failed if any command fails', file = script)
+  print('CURRENT_STEP="Setup"', file = script)
+  print('trap \'echo; echo "ERROR: The pipeline failed during: $CURRENT_STEP. No further steps were run" >&2\' ERR', file = script)
+  print(file = script)
+  print('# Annotate the variants in Mosaic project ', args.project_id, ' and upload the annotations to Mosaic', sep = '', file = script)
+  print('WORKINGPATH=', working_directory, sep = '', file = script)
+  print('cd $WORKINGPATH', file = script)
+
+  # Annotate the SNVs / Indels. The vcf uses the chromosome format of the reference ("chr1" for GRCh38, "1" for GRCh37), so
+  # no chromosome renaming is needed. The vcf has no genotypes, so is annotated as sites only
   annotated_vcf = False
   if short_vcf:
     toml_filename = buildToml(working_directory, resource_info)
     lua_filename = generate_lua_file(working_directory)
     chr_format = (reference == 'GRCh38')
-    bash_filename, bash_file = open_script(working_directory, 1, 'calypso_annotation_pipeline')
-    annotated_vcf, _ = bash_resources(args.queue, resource_info, working_directory, bash_file, short_vcf, chr_format, '', lua_filename, toml_filename)
-    annotate_vcf(resource_info, bash_file, chr_format, args.threads, {}, sites_only = True, include_y_mt = True)
-    print('echo "SNV / Indel annotation completed successfully"', file = bash_file)
-    bash_file.close()
-    os.popen('chmod +x ' + bash_filename).read()
+    write_step(script, steps, 'Annotate the SNVs / Indels')
+    annotated_vcf, _ = bash_resources(args.queue, resource_info, working_directory, script, short_vcf, chr_format, '', lua_filename, toml_filename, write_header = False)
+    print('rm -f $ANNOTATEDVCF', file = script)
+    annotate_vcf(resource_info, script, chr_format, args.threads, {}, sites_only = True, include_y_mt = True)
+    write_output_check(script, '$ANNOTATEDVCF', 'SNV / Indel annotation', '$STDERR')
 
-  # Generate the script to annotate the SVs / CNVs
+  # Annotate the SVs / CNVs
   annotated_sv_vcf = False
   if sv_vcf:
-    sv_filename, sv_file = open_script(working_directory, 2, 'calypso_sv_annotation_pipeline')
-    annotated_sv_vcf = annotate_project_sv_vcf(sv_file, working_directory, resource_info, sv_vcf, args.queue)
-    sv_file.close()
-    os.popen('chmod +x ' + sv_filename).read()
+    write_step(script, steps, 'Annotate the SVs / CNVs')
+    annotated_sv_vcf = annotate_project_sv_vcf(script, working_directory, resource_info, sv_vcf)
+    write_output_check(script, '$SV_ANNOTATED_VCF_GZ', 'SV / CNV annotation', '$SV_STDERR')
 
-  # Generate the script to create the annotation tsvs
-  tsv_filename, tsv_file = open_script(working_directory, 3, 'calypso_generate_tsvs')
-  if args.queue:
-    queue_header(tsv_file, '24:00:00', 4)
-  print('set -eou pipefail', file = tsv_file)
-  print(file = tsv_file)
+  # Generate the annotation tsvs. The tsv generators do not write a tsv if there are no annotations
+  write_step(script, steps, 'Generate the annotation tsvs')
   if resource_info['toolsPath']:
-    print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = tsv_file)
-  print('WORKINGPATH=', working_directory, sep = '', file = tsv_file)
-  print('cd $WORKINGPATH', file = tsv_file)
-
-  # Check the annotated vcf files exist
-  required_vcfs = []
-  if annotated_vcf:
-    required_vcfs.append(('$WORKINGPATH/' + str(annotated_vcf), script_filename(1, 'calypso_annotation_pipeline')))
-  if annotated_sv_vcf:
-    required_vcfs.append(('$WORKINGPATH/' + str(annotated_sv_vcf), script_filename(2, 'calypso_sv_annotation_pipeline')))
-  print(file = tsv_file)
-  print('# Check the annotated vcf files exist', file = tsv_file)
-  for required_vcf, required_script in required_vcfs:
-    print('if [[ ! -f ', required_vcf, ' ]]; then', sep = '', file = tsv_file)
-    print('  echo "ERROR: ', required_vcf, ' does not exist. Run ', required_script, ' before this script"', sep = '', file = tsv_file)
-    print('  exit 1', file = tsv_file)
-    print('fi', file = tsv_file)
+    print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = script)
 
   # SNV / Indel annotation tsvs. No filtering is performed, so the tsvs are generated from the annotated vcf. The tsv
   # commands read the vcf from $FILTEREDVCF. No variant quality tsv is generated, as there are no genotypes
   tsv_files = []
   if annotated_vcf:
-    print(file = tsv_file)
-    print('# Generate tsv files to upload SNV / Indel annotations to Mosaic. No filtering is performed in this mode, so', file = tsv_file)
-    print('# the tsvs are generated from the annotated vcf', file = tsv_file)
-    print('FILTEREDVCF=$WORKINGPATH/', annotated_vcf, sep = '', file = tsv_file)
-    print('GENERATE_TSV=', root_path, '/generate_annotation_tsv.py', sep = '', file = tsv_file)
-    print('GENERATE_HGVS_TSV=', root_path, '/generate_hgvs_annotation_tsv.py', sep = '', file = tsv_file)
-    print('GENERATE_PROTEIN_EFFECTS_TSV=', root_path, '/generate_protein_effects_tsv.py', sep = '', file = tsv_file)
-    print('MOSAIC_JSON=', args.mosaic_json, sep = '', file = tsv_file)
-    print('INPUT_TOML=', args.toml, sep = '', file = tsv_file)
-    tsv_files = write_annotation_tsv_commands(tsv_file, mosaic_info, missing_uids, private_resources, reference, resource_info, False)
+    print('# No filtering is performed in this mode, so the tsvs are generated from the annotated vcf', file = script)
+    print('FILTEREDVCF=$WORKINGPATH/', annotated_vcf, sep = '', file = script)
+    print('GENERATE_TSV=', root_path, '/generate_annotation_tsv.py', sep = '', file = script)
+    print('GENERATE_HGVS_TSV=', root_path, '/generate_hgvs_annotation_tsv.py', sep = '', file = script)
+    print('GENERATE_PROTEIN_EFFECTS_TSV=', root_path, '/generate_protein_effects_tsv.py', sep = '', file = script)
+    print('MOSAIC_JSON=', args.mosaic_json, sep = '', file = script)
+    print('INPUT_TOML=', args.toml, sep = '', file = script)
+    tsv_files = write_annotation_tsv_commands(script, mosaic_info, missing_uids, private_resources, reference, resource_info, False)
 
-  # SV / CNV annotation tsv. No tsv is generated if there are no annotations, so it is only uploaded if it exists
+  # SV / CNV annotation tsv
   sv_tsv = 'SV_SVAF.tsv'
   if annotated_sv_vcf:
-    print(file = tsv_file)
-    print('# Resource: SV / CNV', file = tsv_file)
-    print('echo "Creating tsv file for SV / CNV..."', file = tsv_file)
-    print('GENERATE_SV_TSV=', root_path, '/generate_sv_annotation_tsv.py', sep = '', file = tsv_file)
-    print('MOSAIC_SV_JSON=', args.mosaic_sv_json, sep = '', file = tsv_file)
-    print('python3 $GENERATE_SV_TSV ', end = '', file = tsv_file)
-    print('-v $WORKINGPATH/', annotated_sv_vcf, ' ', sep = '', end = '', file = tsv_file)
-    print('-o $WORKINGPATH/', sv_tsv, ' ', sep = '', end = '', file = tsv_file)
-    print('-r ', reference, ' ', sep = '', end = '', file = tsv_file)
-    print('-m $MOSAIC_SV_JSON', end = '', file = tsv_file)
-    print(' -s $TOOLPATH' if resource_info['toolsPath'] else '', file = tsv_file)
-  tsv_file.close()
-  os.popen('chmod +x ' + tsv_filename).read()
+    print(file = script)
+    print('# Resource: SV / CNV', file = script)
+    print('echo "Creating tsv file for SV / CNV..."', file = script)
+    print('GENERATE_SV_TSV=', root_path, '/generate_sv_annotation_tsv.py', sep = '', file = script)
+    print('MOSAIC_SV_JSON=', args.mosaic_sv_json, sep = '', file = script)
+    print('python3 $GENERATE_SV_TSV ', end = '', file = script)
+    print('-v $WORKINGPATH/', annotated_sv_vcf, ' ', sep = '', end = '', file = script)
+    print('-o $WORKINGPATH/', sv_tsv, ' ', sep = '', end = '', file = script)
+    print('-r ', reference, ' ', sep = '', end = '', file = script)
+    print('-m $MOSAIC_SV_JSON', end = '', file = script)
+    print(' -s $TOOLPATH' if resource_info['toolsPath'] else '', file = script)
 
-  # Generate the script to upload the annotation tsvs. The variants are already in the project, so are not uploaded
+  # Upload the annotation tsvs. The variants are already in the project, so are not uploaded. Only the tsvs that were
+  # generated are uploaded
   annotation_project_id = get_annotation_project_id(api_store, reference)
-  upload_filename, upload_file = open_script(working_directory, 4, 'calypso_upload_annotations')
-  print('set -eou pipefail', file = upload_file)
-  print(file = upload_file)
-  print('API_CLIENT=', args.api_client, sep = '', file = upload_file)
-  print('CONFIG=', args.client_config, sep = '', file = upload_file)
-  print('WORKINGPATH=', working_directory, sep = '', file = upload_file)
-  write_annotation_upload_commands(upload_file, tsv_files, annotation_project_id, args.project_id)
+  write_step(script, steps, 'Upload the annotation tsvs to Mosaic')
+  print('API_CLIENT=', args.api_client, sep = '', file = script)
+  print('CONFIG=', args.client_config, sep = '', file = script)
+  write_annotation_upload_commands(script, tsv_files, annotation_project_id, args.project_id)
   if annotated_sv_vcf:
-    print(file = upload_file)
-    print('# Upload SV / CNV annotations', file = upload_file)
-    print('SV_TSV=$WORKINGPATH/', sv_tsv, sep = '', file = upload_file)
-    write_upload_if_exists(upload_file, '$SV_TSV', annotation_project_id, sv_tsv)
-  upload_file.close()
-  os.popen('chmod +x ' + str(upload_filename)).read()
+    print(file = script)
+    print('# Upload SV / CNV annotations', file = script)
+    print('SV_TSV=$WORKINGPATH/', sv_tsv, sep = '', file = script)
+    write_upload_if_exists(script, '$SV_TSV', annotation_project_id, sv_tsv)
+  print(file = script)
+  print('echo "Annotation of the project variants completed successfully"', file = script)
+  script.close()
+  os.popen('chmod +x ' + str(script_name)).read()
 
   # Prepare the project: import the annotations so they are visible in the project, and set the default annotations
   if short_vcf:
@@ -2038,18 +2045,30 @@ def project_variants_pipeline(args, root_path, project, api_store, reference, re
   if short_vcf:
     set_default_annotations(project, mosaic_info, project_annotations, public_annotations)
 
-  print('Scripts to annotate the project variants and upload the annotations were written to: ', working_directory, sep = '')
+  print('The script to annotate the project variants and upload the annotations is: ', script_name, sep = '')
 
-# Write the script to annotate the SV / CNV vcf built from the project variants with svafotate. No filtering is
-# performed. Returns the name of the annotated vcf
-def annotate_project_sv_vcf(script, working_directory, resource_info, sv_vcf, use_queue):
-  annotated_vcf = os.path.basename(sv_vcf).replace('.vcf.gz', '') + '_annotated.vcf'
-
-  # Add the queue information if requested
-  if use_queue:
-    queue_header(script, '10:00:00', 1, '64G')
-  print('set -eou pipefail', file = script)
+# Write the header for a step of the project variants pipeline. The step number is its position in the list of steps
+def write_step(script, steps, step):
   print(file = script)
+  print('#####', file = script)
+  print('##### Step ', steps.index(step) + 1, ' of ', len(steps), ': ', step, sep = '', file = script)
+  print('#####', file = script)
+  print('CURRENT_STEP="Step ', steps.index(step) + 1, ' of ', len(steps), ': ', step, '"', sep = '', file = script)
+  print('echo "$CURRENT_STEP"', file = script)
+
+# Write a check that a step created its output file, so the following steps are not run if it did not. The stderr file
+# for the step is reported to help identify the problem
+def write_output_check(script, output_file, description, stderr_file):
+  print('if [[ ! -s ', output_file, ' ]]; then', sep = '', file = script)
+  print('  echo "ERROR: ', description, ' did not create ', output_file, '. Check ', stderr_file, '"', sep = '', file = script)
+  print('  exit 1', file = script)
+  print('fi', file = script)
+  print('echo "', description, ' completed successfully"', sep = '', file = script)
+
+# Write the commands to annotate the SV / CNV vcf built from the project variants with svafotate. No filtering is
+# performed. Returns the name of the annotated vcf
+def annotate_project_sv_vcf(script, working_directory, resource_info, sv_vcf):
+  annotated_vcf = os.path.basename(sv_vcf).replace('.vcf.gz', '') + '_annotated.vcf'
 
   # Define the tools, resources, and files
   print('# Define the tools', file = script)
@@ -2070,6 +2089,9 @@ def annotate_project_sv_vcf(script, working_directory, resource_info, sv_vcf, us
   print('SV_STDERR=$WORKINGPATH/sv_pipeline.stderr', file = script)
   print(file = script)
 
+  # Remove the output of any previous run, so it can't be mistaken for the output of this run
+  print('rm -f $SV_ANNOTATED_VCF $SV_ANNOTATED_VCF_GZ $SV_ANNOTATED_VCF_GZ.tbi', file = script)
+
   # Annotate the vcf. The "mis" annotations (overlapping SVs with a different SV type) are required for the CNVs
   print('echo -n "Annotating SV / CNV VCF..."', file = script)
   print('$SVAFOTATE annotate -v $SV_VCF \\', file = script)
@@ -2082,7 +2104,6 @@ def annotate_project_sv_vcf(script, working_directory, resource_info, sv_vcf, us
   print('$BCFTOOLS index -t $SV_ANNOTATED_VCF_GZ', file = script)
   print('rm -f $SV_ANNOTATED_VCF', file = script)
   print('echo "complete"', file = script)
-  print('echo "SV / CNV annotation completed successfully"', file = script)
 
   return annotated_vcf + '.gz'
 
