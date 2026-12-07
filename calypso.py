@@ -1454,16 +1454,17 @@ def generate_lua_file(working_directory):
 # Every project generates the same set of scripts, so if they are submitted to a queue (e.g. slurm, which uses the
 # script name as the job name), jobs from different projects can't be distinguished. Add an identifier, unique to the
 # project(s), after the numerical prefix of each script name. Multiple projects are named by all of their ids, unless there
-# are too many, in which case the first id, the number of additional projects, and a hash of all the ids are used
+# are too many, in which case the lowest id, the number of additional projects, and a hash of all the ids are used. The ids
+# are sorted, so the same projects always give the same identifier, whatever order they were supplied in
 def set_script_identifier(project_ids):
   global script_identifier
   if not isinstance(project_ids, list):
     project_ids = [project_ids]
-  project_ids = [str(x) for x in project_ids]
+  project_ids = sorted(set(str(x) for x in project_ids), key = int)
   if len(project_ids) <= MAX_PROJECT_IDS_IN_NAME:
     script_identifier = 'p' + '_'.join(project_ids)
   else:
-    ids_hash = hashlib.sha1(','.join(sorted(project_ids, key = int)).encode()).hexdigest()[:8]
+    ids_hash = hashlib.sha1(','.join(project_ids).encode()).hexdigest()[:8]
     script_identifier = 'p' + project_ids[0] + '_plus' + str(len(project_ids) - 1) + '_' + ids_hash
 
 # Build the name of a pipeline script. The numerical prefix gives the order in which the scripts are to be run
