@@ -6,7 +6,7 @@ import sys
 
 import read_resource_jsons as read_resources
 
-# The SV type is written to the ALT column and is also output as an annotation
+# The SV type is written to the ALT column. It is not output as an annotation
 SVTYPE = 'SVTYPE'
 
 # CNV records have an SVTYPE of CNV, so the SV type is taken from the ALT allele instead
@@ -26,18 +26,14 @@ def main():
   # Define the executable bcftools command
   bcftools = os.path.join(args.tools_directory, 'bcftools', 'bcftools') if args.tools_directory else 'bcftools'
 
-  # Read the mosaicJson file and get the name, uid and type of every annotation to be uploaded to Mosaic. SVTYPE is
-  # handled separately as it is always extracted (to populate the ALT column), and is only output if the record has
-  # other annotations
+  # Read the mosaicJson file and get the name, uid and type of every annotation to be uploaded to Mosaic. The SV type is
+  # only used to populate the ALT column (which Mosaic uses to identify the SV), so is not output as an annotation, even
+  # if it is defined in the Mosaic json
   mosaic_info = read_resources.read_mosaic_json(args.mosaic_json, args.reference)
   annotations = {}
-  svtype_uid = False
   for resource in mosaic_info['resources']:
     for annotation, info in mosaic_info['resources'][resource]['annotations'].items():
       if annotation == SVTYPE:
-        if svtype_uid:
-          fail('Annotation ' + SVTYPE + ' is defined for multiple resources in ' + str(args.mosaic_json))
-        svtype_uid = info['uid']
         continue
       if annotation in annotations:
         fail('Annotation ' + str(annotation) + ' is defined for multiple resources in ' + str(args.mosaic_json))
@@ -45,16 +41,13 @@ def main():
         fail('Annotation type (' + str(info['type']) + ') for annotation ' + str(annotation) + ', is unknown')
       annotations[annotation] = {'uid': info['uid'], 'type': str(info['type'])}
 
-  if not svtype_uid:
-    fail('The Mosaic json (' + str(args.mosaic_json) + ') does not define the ' + SVTYPE + ' annotation')
-
   # Remove any output from a previous run so a stale tsv is never uploaded
   if os.path.exists(args.output_tsv):
     os.remove(args.output_tsv)
 
   # If there are no annotations to upload, there is nothing to do
   if not annotations:
-    print('No annotations (other than ' + SVTYPE + ') are defined in ' + str(args.mosaic_json) + '. No tsv will be generated')
+    print('No annotations (other than ' + SVTYPE + ', which is not output) are defined in ' + str(args.mosaic_json) + '. No tsv will be generated')
     return
 
   # Parse the vcf files and build the records for the tsv. Records with the same coordinates and SV type are only
@@ -69,11 +62,11 @@ def main():
     print('No variants with annotations found. No tsv will be generated')
     return
   with open(args.output_tsv, 'w') as output_file:
-    print('CHROM\tSTART\tEND\tREF\tALT\t', svtype_uid, '\t', '\t'.join(str(x['uid']) for x in annotations.values()), sep = '', file = output_file)
+    print('CHROM\tSTART\tEND\tREF\tALT\t', '\t'.join(str(x['uid']) for x in annotations.values()), sep = '', file = output_file)
 
     # The SV type is the last field of the identifier (the ALT column)
     for identifier, values in records.items():
-      print('\t'.join(identifier + identifier[-1:] + values), file = output_file)
+      print('\t'.join(identifier + values), file = output_file)
   print('Wrote ', len(records), ' records to ', args.output_tsv, sep = '')
 
 # Input options
