@@ -8,8 +8,9 @@ import subprocess
 import sys
 import zipfile
 
-# Convert the variants tsv downloaded from a Mosaic project (the /variants/tsv endpoint) into sites only vcf files: one
-# for SNVs / Indels and one for SVs / CNVs. A vcf is only written if the project has variants of that kind. The vcf
+# Convert the variants tsvs downloaded from one or more Mosaic projects (the /variants/tsv endpoint) into sites only vcf
+# files: one for SNVs / Indels and one for SVs / CNVs. A vcf is only written if there are variants of that kind. Variants
+# that appear in multiple tsvs (e.g. the same variant in different projects) are only included once. The vcf
 # records are built so that the annotation tsvs generated from them map back to exactly the same Mosaic variants:
 #   - Mosaic positions are 1-based, so r_start is the vcf POS
 #   - Mosaic end positions are exclusive. For SNVs / Indels, r_end is POS + len(REF), which the annotation tsv
@@ -31,7 +32,7 @@ CHROM_ORDER = {'X': 23, 'Y': 24, 'M': 25, 'MT': 25}
 
 def main():
   parser = argparse.ArgumentParser(description = 'Convert a Mosaic project variants tsv into SNV / Indel and SV vcf files')
-  parser.add_argument('--input_tsv', '-i', required = True, metavar = 'string', help = 'The variants tsv downloaded from Mosaic (may be gzip or zip compressed)')
+  parser.add_argument('--input_tsv', '-i', required = True, nargs = '+', metavar = 'string', help = 'One or more variants tsvs downloaded from Mosaic (may be gzip or zip compressed)')
   parser.add_argument('--output_prefix', '-o', required = True, metavar = 'string', help = 'The prefix (including path) for the output vcf files')
   parser.add_argument('--reference', '-r', required = True, metavar = 'string', help = 'The reference genome (GRCh37 or GRCh38)')
   parser.add_argument('--bcftools', '-b', required = False, default = 'bcftools', metavar = 'string', help = 'The bcftools executable')
@@ -42,14 +43,29 @@ def main():
     if vcf:
       print('Wrote ', vcf, sep = '')
 
-# Convert the Mosaic variants tsv into vcf files. Returns the names of the SNV / Indel and SV vcfs, or False for either
-# if there are no variants of that kind
-def tsv_to_vcfs(input_tsv, output_prefix, reference, bcftools):
+# Convert the Mosaic variants tsvs into vcf files. input_tsvs is a single tsv or a list of tsvs. Returns the names of the
+# SNV / Indel and SV vcfs, or False for either if there are no variants of that kind
+def tsv_to_vcfs(input_tsvs, output_prefix, reference, bcftools):
   if reference not in ['GRCh37', 'GRCh38']:
     fail('Unknown reference: ' + str(reference))
-  short_variants, sv_variants = read_variants(read_tsv(input_tsv), reference)
+  if isinstance(input_tsvs, str):
+    input_tsvs = [input_tsvs]
+
+  # Read the variants from each tsv. Variants already read from a previous tsv are not added again
+  short_variants = {}
+  sv_variants = {}
+  duplicates = 0
+  for input_tsv in input_tsvs:
+    variants, duplicates_in_tsv = read_variants(read_tsv(input_tsv), reference, short_variants, sv_variants)
+    duplicates += duplicates_in_tsv
+    if variants == 0:
+      warning(str(input_tsv) + ' contains no variants')
+    elif len(input_tsvs) > 1:
+      print('Read ', variants, ' variants from ', input_tsv, sep = '')
+  if duplicates:
+    print('Removed ', duplicates, ' duplicate variants', sep = '')
   if not short_variants and not sv_variants:
-    fail('The Mosaic project contains no variants')
+    fail('The Mosaic project(s) contain no variants')
 
   short_vcf = False
   if short_variants:
@@ -79,15 +95,16 @@ def read_tsv(input_tsv):
 
   return data.decode('utf-8')
 
-# Parse the variants into SNV / Indel and SV records. Duplicate variants are only included once
-def read_variants(text, reference):
+# Parse the variants into the SNV / Indel and SV records. Duplicate variants (within this tsv, or already read from
+# another tsv) are only included once. Returns the number of variants in the tsv and the number of duplicates
+def read_variants(text, reference, short_variants, sv_variants):
   reader = csv.DictReader(io.StringIO(text), delimiter = '\t')
   missing_columns = [column for column in REQUIRED_COLUMNS if column not in (reader.fieldnames or [])]
   if missing_columns:
     fail('The Mosaic variants tsv is missing the columns: ' + ', '.join(missing_columns) + '. Found columns: ' + ', '.join(reader.fieldnames or []))
 
-  short_variants = {}
-  sv_variants = {}
+  variants = 0
+  duplicates = 0
   end_mismatches = 0
   skipped_svs = 0
   for line_number, row in enumerate(reader, start = 2):
@@ -100,13 +117,18 @@ def read_variants(text, reference):
     ref = row['ref'].strip().upper()
     alt = row['alt'].strip()
     variant_id = row['id'].strip()
+    variants += 1
 
     # SNVs / Indels. The tsv generators use the vcf END (POS + len(REF) - 1) to build the Mosaic end position, so
     # count any variants where this doesn't match Mosaic, as their annotations will not map to the Mosaic variant
     if NUCLEOTIDES.match(ref) and NUCLEOTIDES.match(alt.upper()):
       if pos + len(ref) != r_end:
         end_mismatches += 1
-      short_variants.setdefault((chrom, pos, ref, alt.upper()), variant_id)
+      key = (chrom, pos, ref, alt.upper())
+      if key in short_variants:
+        duplicates += 1
+      else:
+        short_variants[key] = variant_id
 
     # SVs / CNVs. The SV type is the alt column
     else:
@@ -115,14 +137,18 @@ def read_variants(text, reference):
       if not sv_type or end < pos:
         skipped_svs += 1
         continue
-      sv_variants.setdefault((chrom, pos, ref or 'N', sv_type, end), variant_id)
+      key = (chrom, pos, ref or 'N', sv_type, end)
+      if key in sv_variants:
+        duplicates += 1
+      else:
+        sv_variants[key] = variant_id
 
   if end_mismatches:
     warning(str(end_mismatches) + ' SNVs / Indels have an end position that does not match their REF allele. Annotations for these variants may not be associated with the Mosaic variants')
   if skipped_svs:
     warning(str(skipped_svs) + ' SVs were skipped as they have no SV type or an end position before the start position')
 
-  return short_variants, sv_variants
+  return variants, duplicates
 
 # Mosaic chromosomes have no "chr" prefix. Use the chromosome format of the reference: "chr1" for GRCh38, "1" for GRCh37
 def vcf_chrom(chrom, reference):

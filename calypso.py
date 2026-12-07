@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -34,12 +35,19 @@ def main():
   api_store  = Store(config_file = args.client_config)
   api_mosaic = Mosaic(config_file = args.client_config)
 
-  # Open an api client project object for the defined project
-  project = api_mosaic.get_project(args.project_id)
+  # Open an api client project object for each defined project. Multiple projects are only allowed when only annotating
+  # the project variants, and must all use the same reference genome
+  projects = {}
+  reference = False
+  for project_id in args.project_ids:
+    projects[project_id] = api_mosaic.get_project(project_id)
+    project_reference = projects[project_id].get_project_settings()['reference']
+    if reference and project_reference != reference:
+      fail('All projects must use the same reference genome. Project ' + str(project_id) + ' uses ' + str(project_reference) + ', but project ' + str(args.project_ids[0]) + ' uses ' + str(reference))
+    reference = project_reference
+  project = projects[args.project_ids[0]]
 
-  # Get the project settings and define the reference genome
-  project_settings = project.get_project_settings()
-  reference = project_settings['reference']
+  # Check the reference genome
   if reference not in allowed_references:
     fail('The specified reference (' + str(reference) + ') is not recognised. Allowed values are: ' + str(', '.join(allowed_references)))
   if args.verbose_output:
@@ -71,17 +79,17 @@ def main():
   resource_info = calypso_tools(resource_info, args.verbose_output)
 
   # Define paths to be used by Calypso. Runs using only the project variants use their own directory, named with the
-  # project id (after any user supplied prefix), so they don't overwrite the files of a standard run or of another project
+  # project id(s) (after any user supplied prefix), so they don't overwrite the files of a standard run or of another run
+  set_script_identifier(args.project_ids)
   directory_prefix = args.directory_prefix
   if args.only_use_project_variants:
-    directory_prefix = (str(directory_prefix) + '_' if directory_prefix else '') + 'p' + str(args.project_id) + '_project_variants'
+    directory_prefix = (str(directory_prefix) + '_' if directory_prefix else '') + str(script_identifier) + '_project_variants'
   set_working_directory(resource_info['version'], directory_prefix)
-  set_script_identifier(args.project_id)
 
   # If only the variants already in the project are to be annotated, no vcf files or sample information are used, so
   # run the project variants pipeline instead
   if args.only_use_project_variants:
-    project_variants_pipeline(args, root_path, project, api_store, reference, resource_info)
+    project_variants_pipeline(args, root_path, projects, api_store, reference, resource_info)
     return
 
   # Samples with no sequencing data (e.g. relatives added to the pedigree only to connect other family members) can be
@@ -893,7 +901,7 @@ def parse_command_line():
   directories.add_argument('--tools_directory', '-s', required = False, metavar = 'string', help = 'The path to the directory where the tools to use live')
   case_arguments.add_argument('--non_sequenced_samples', '-ns', required = False, metavar = 'string', help = 'A comma separated list of Mosaic sample names with no sequencing data (e.g. relatives added only to connect the pedigree). These samples are ignored by the pipeline')
   case_arguments.add_argument('--ped', '-e', required = False, metavar = 'string', help = 'The pedigree file for the family. Not required for singletons')
-  mosaic_arguments.add_argument('--project_id', '-p', required = True, metavar = 'string', help = 'The project id that variants will be uploaded to')
+  mosaic_arguments.add_argument('--project_id', '-p', required = True, metavar = 'string', help = 'The project id that variants will be uploaded to. With --only_use_project_variants (-pv), this can be a comma separated list of project ids, whose variants are all annotated together')
 
   # Annotate the variants already in the Mosaic project, instead of variants from vcf files
   input_files.add_argument('--only_use_project_variants', '-pv', required = False, action = 'store_true', help = 'Annotate the variants already in the Mosaic project and upload the annotations. No vcf files are used, and no filtering or exomiser steps are performed')
@@ -970,6 +978,23 @@ def check_arguments(args, root_path):
   # Check that the api_client directory exists
   if args.api_client[-1] != '/': args.api_client += '/'
   if not os.path.exists(args.api_client): fail('ERROR: The api client directory does not exist (' + str(args.api_client) + ')')
+
+  # Parse the project ids. Multiple (comma separated) project ids are only allowed when only annotating the project
+  # variants. args.project_id is set to the first project id
+  args.project_ids = []
+  for project_id in str(args.project_id).split(','):
+    project_id = project_id.strip()
+    if not project_id:
+      continue
+    if not project_id.isdigit():
+      fail('The project id (' + str(project_id) + ') must be an integer')
+    if project_id not in args.project_ids:
+      args.project_ids.append(project_id)
+  if not args.project_ids:
+    fail('No project id was supplied')
+  if len(args.project_ids) > 1 and not args.only_use_project_variants:
+    fail('Multiple project ids can only be supplied with --only_use_project_variants (-pv)')
+  args.project_id = args.project_ids[0]
 
   # When only the project variants are annotated, the variants come from Mosaic, so input vcfs cannot be supplied. Options
   # that only apply to samples, filtering, or exomiser are ignored
@@ -1125,9 +1150,7 @@ def read_mosaic_info(args, reference, resource_info):
 def check_annotations(args, project, mosaic_info):
 
   # Get all the project annotations already in the Mosaic project
-  project_annotations = {}
-  for annotation in project.get_variant_annotations():
-    project_annotations[annotation['uid']] = {'id': annotation['id'], 'name': annotation['name'], 'type': annotation['value_type']}
+  project_annotations = get_project_annotations(project)
 
   # Get all available public annotations
   public_annotations = {}
@@ -1157,6 +1180,14 @@ def check_annotations(args, project, mosaic_info):
           missing_uids.setdefault(resource, []).append(uid)
 
   return project_annotations, public_annotations, private_resources, missing_uids
+
+# Get all the annotations already in a Mosaic project
+def get_project_annotations(project):
+  project_annotations = {}
+  for annotation in project.get_variant_annotations():
+    project_annotations[annotation['uid']] = {'id': annotation['id'], 'name': annotation['name'], 'type': annotation['value_type']}
+
+  return project_annotations
 
 # Remove unwanted annotations from the project and import the public annotations defined in the Mosaic resources
 # file. project_annotations is updated with the imported annotations
@@ -1422,10 +1453,18 @@ def generate_lua_file(working_directory):
 
 # Every project generates the same set of scripts, so if they are submitted to a queue (e.g. slurm, which uses the
 # script name as the job name), jobs from different projects can't be distinguished. Add an identifier, unique to the
-# project, after the numerical prefix of each script name
-def set_script_identifier(project_id):
+# project(s), after the numerical prefix of each script name. Multiple projects are named by all of their ids, unless there
+# are too many, in which case the first id, the number of additional projects, and a hash of all the ids are used
+def set_script_identifier(project_ids):
   global script_identifier
-  script_identifier = 'p' + str(project_id)
+  if not isinstance(project_ids, list):
+    project_ids = [project_ids]
+  project_ids = [str(x) for x in project_ids]
+  if len(project_ids) <= MAX_PROJECT_IDS_IN_NAME:
+    script_identifier = 'p' + '_'.join(project_ids)
+  else:
+    ids_hash = hashlib.sha1(','.join(sorted(project_ids, key = int)).encode()).hexdigest()[:8]
+    script_identifier = 'p' + project_ids[0] + '_plus' + str(len(project_ids) - 1) + '_' + ids_hash
 
 # Build the name of a pipeline script. The numerical prefix gives the order in which the scripts are to be run
 def script_filename(number, name):
@@ -1897,34 +1936,41 @@ def queue_header(script, time, cpus, mem = '8G'):
 #   2. annotate the SVs / CNVs (if the project has any)
 #   3. generate the annotation tsvs
 #   4. upload the annotation tsvs to Mosaic
-def project_variants_pipeline(args, root_path, project, api_store, reference, resource_info):
-  print('Annotating the variants in Mosaic project ', args.project_id, sep = '')
+def project_variants_pipeline(args, root_path, projects, api_store, reference, resource_info):
+  project_ids = list(projects.keys())
+  project = projects[project_ids[0]]
+  print('Annotating the variants in Mosaic project', 's ' if len(project_ids) > 1 else ' ', ', '.join(project_ids), sep = '')
 
-  # Download all the variants in the project
-  print('Downloading the project variants...', end = '', flush = True)
-  variants_tsv = str(working_directory) + 'project_variants.tsv'
-  try:
-    data = project.get_download_variants_tsv()
-  except Exception as e:
-    fail('Failed to download the variants from project ' + str(args.project_id) + '. Error was: ' + str(e))
+  # Download all the variants in each project
+  variants_tsvs = []
+  for project_id in project_ids:
+    print('Downloading the variants from project ', project_id, '...', sep = '', end = '', flush = True)
+    variants_tsv = str(working_directory) + 'project_variants_' + str(project_id) + '.tsv'
+    try:
+      data = projects[project_id].get_download_variants_tsv()
+    except Exception as e:
+      fail('Failed to download the variants from project ' + str(project_id) + '. Error was: ' + str(e))
 
-  # Older versions of the api client attempt to decode the download as json, and return None
-  if data is None:
-    fail('The variants tsv download from Mosaic was empty. Check that the api client (' + str(args.api_client) + ') returns the raw download from get_download_variants_tsv')
-  if isinstance(data, str):
-    data = data.encode('utf-8')
-  with open(variants_tsv, 'wb') as tsv_file:
-    tsv_file.write(data)
-  print('complete')
+    # Older versions of the api client attempt to decode the download as json, and return None
+    if data is None:
+      fail('The variants tsv download from Mosaic was empty. Check that the api client (' + str(args.api_client) + ') returns the raw download from get_download_variants_tsv')
+    if isinstance(data, str):
+      data = data.encode('utf-8')
+    with open(variants_tsv, 'wb') as tsv_file:
+      tsv_file.write(data)
+    variants_tsvs.append(variants_tsv)
+    print('complete')
 
-  # Convert the variants into vcf files. Either may be False if the project has no variants of that kind
+  # Convert the variants from all projects into a single SNV / Indel vcf and a single SV vcf, removing variants that
+  # appear in multiple projects. Either may be False if there are no variants of that kind
   vcf_prefix = str(working_directory) + str(script_identifier) + '_project_variants'
-  short_vcf, sv_vcf = project_variants.tsv_to_vcfs(variants_tsv, vcf_prefix, reference, resource_info['tools']['bcftools'])
+  short_vcf, sv_vcf = project_variants.tsv_to_vcfs(variants_tsvs, vcf_prefix, reference, resource_info['tools']['bcftools'])
 
-  # Read the Mosaic resources file and check that the SNV / Indel annotations are available
+  # Read the Mosaic resources file and check that the SNV / Indel annotations are available. Public annotations are the
+  # same for all projects, so are only checked using the first project
   if short_vcf:
     mosaic_info = read_mosaic_info(args, reference, resource_info)
-    project_annotations, public_annotations, private_resources, missing_uids = check_annotations(args, project, mosaic_info)
+    _, public_annotations, private_resources, missing_uids = check_annotations(args, project, mosaic_info)
 
   # The SV annotations are defined in the Mosaic SV json
   if sv_vcf:
@@ -1933,9 +1979,7 @@ def project_variants_pipeline(args, root_path, project, api_store, reference, re
         fail('The project contains SVs, which requires that --mosaic_sv_json (-sm) is set')
       args.mosaic_sv_json = resource_info['sv_json']
     sv_mosaic_info = read_resources.read_mosaic_json(args.mosaic_sv_json, reference)
-    sv_project_annotations, sv_public_annotations, _, sv_missing_uids = check_annotations(args, project, sv_mosaic_info)
-    if not short_vcf:
-      project_annotations, public_annotations = sv_project_annotations, sv_public_annotations
+    _, sv_public_annotations, _, sv_missing_uids = check_annotations(args, project, sv_mosaic_info)
 
   # Generate a single script to run all the steps. Each step is only run once the previous steps have completed: the
   # script exits on the first error (set -eou pipefail), and the output of each annotation step is checked before the
@@ -1963,7 +2007,7 @@ def project_variants_pipeline(args, root_path, project, api_store, reference, re
   print('CURRENT_STEP="Setup"', file = script)
   print('trap \'echo; echo "ERROR: The pipeline failed during: $CURRENT_STEP. No further steps were run" >&2\' ERR', file = script)
   print(file = script)
-  print('# Annotate the variants in Mosaic project ', args.project_id, ' and upload the annotations to Mosaic', sep = '', file = script)
+  print('# Annotate the variants in Mosaic project', 's ' if len(project_ids) > 1 else ' ', ', '.join(project_ids), ' and upload the annotations to Mosaic', sep = '', file = script)
   print('WORKINGPATH=', working_directory, sep = '', file = script)
   print('cd $WORKINGPATH', file = script)
 
@@ -2037,13 +2081,15 @@ def project_variants_pipeline(args, root_path, project, api_store, reference, re
   script.close()
   os.popen('chmod +x ' + str(script_name)).read()
 
-  # Prepare the project: import the annotations so they are visible in the project, and set the default annotations
-  if short_vcf:
-    import_project_annotations(project, mosaic_info, missing_uids, project_annotations, public_annotations)
-  if sv_vcf:
-    import_project_annotations(project, sv_mosaic_info, sv_missing_uids, project_annotations, public_annotations)
-  if short_vcf:
-    set_default_annotations(project, mosaic_info, project_annotations, public_annotations)
+  # Prepare each project: import the annotations so they are visible in the project, and set the default annotations
+  for project_id in project_ids:
+    project_annotations = get_project_annotations(projects[project_id])
+    if short_vcf:
+      import_project_annotations(projects[project_id], mosaic_info, missing_uids, project_annotations, public_annotations)
+    if sv_vcf:
+      import_project_annotations(projects[project_id], sv_mosaic_info, sv_missing_uids, project_annotations, sv_public_annotations)
+    if short_vcf:
+      set_default_annotations(projects[project_id], mosaic_info, project_annotations, public_annotations)
 
   print('The script to annotate the project variants and upload the annotations is: ', script_name, sep = '')
 
@@ -2532,6 +2578,9 @@ date = str(date.today())
 
 # Store the allowed references that can be specified on the command line
 allowed_references = ['GRCh37', 'GRCh38']
+
+# The maximum number of project ids to include in the script and directory names
+MAX_PROJECT_IDS_IN_NAME = 4
 
 # The VEP fields and options needed for the MANE protein effects tsv (generate_protein_effects_tsv.py), added to the VEP
 # call on GRCh38 when the resource json doesn't already include them. --mane adds MANE_SELECT and MANE_PLUS_CLINICAL,
