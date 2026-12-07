@@ -114,9 +114,11 @@ def get_vep_version(header):
     if match: return match.group(1)
   return None
 
-# Strip a "chr" prefix and add one to the end position, as the other annotation tsvs do
+# Strip a "chr" prefix and add one to the end position, as the other annotation tsvs do. Mosaic names the mitochondrial
+# chromosome MT
 def update_coords(chrom, end):
   if chrom.startswith('chr'): chrom = chrom[3:]
+  if chrom == 'M': chrom = 'MT'
   return chrom, str(int(end) + 1)
 
 # VEP percent-encodes some characters in the INFO field, e.g. "=" in a synonymous HGVSp

@@ -133,8 +133,9 @@ def process_vcf(bcftools, vcf, annotations, output_file):
 # Update the chromosome and position in the tsv file
 def updateCoords(chrom, pos):
 
-  # Check that the chromosome does not include "chr" prefix
-  if chrom.startswith('chr'): chrom = chrom.strip('chr')
+  # Check that the chromosome does not include "chr" prefix. Mosaic names the mitochondrial chromosome MT
+  if chrom.startswith('chr'): chrom = chrom[3:]
+  if chrom == 'M': chrom = 'MT'
 
   # Add one to the end position
   pos = str(int(pos) + 1)

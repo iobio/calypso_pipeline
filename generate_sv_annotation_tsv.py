@@ -133,8 +133,11 @@ def process_vcf(bcftools, vcf, annotations, records):
     if svtype == 'CNV':
       svtype = CNV_ALTS.get(alt, svtype)
 
-    # Mosaic does not use the "chr" prefix and the end position is exclusive
-    identifier = (chrom[3:] if chrom.startswith('chr') else chrom, start, str(int(end) + 1), ref, svtype)
+    # Mosaic does not use the "chr" prefix, names the mitochondrial chromosome MT, and the end position is exclusive
+    chrom = chrom[3:] if chrom.startswith('chr') else chrom
+    if chrom == 'M':
+      chrom = 'MT'
+    identifier = (chrom, start, str(int(end) + 1), ref, svtype)
     if identifier in records:
       duplicates += 1
     else:

@@ -1520,8 +1520,9 @@ def bash_resources(use_queue, resource_info, working_directory, bash_file, vcf, 
 
 # Annotate the vcf file using bcftools, vcfanno, and VEP. If sites_only is set, the vcf has no genotypes (e.g. it was built
 # from the variants in a Mosaic project), so the vcf is not subset to samples, and is not normalized, so that the annotated
-# variants match the input variants exactly. The genotype based FORMAT/VAF and HWE tags are not added
-def annotate_vcf(resource_info, bash_file, chr_format, threads, samples, sites_only = False):
+# variants match the input variants exactly. The genotype based FORMAT/VAF and HWE tags are not added. If include_y_mt is
+# set, variants on the Y and mitochondrial chromosomes are annotated, otherwise only the autosomes and X are annotated
+def annotate_vcf(resource_info, bash_file, chr_format, threads, samples, sites_only = False, include_y_mt = False):
 
   # Generate a comma separated list of samples to extract from the vcf file
   sample_list = ''
@@ -1550,29 +1551,24 @@ def annotate_vcf(resource_info, bash_file, chr_format, threads, samples, sites_o
 
 ################
 ################
-################ Limiting to autosome and X was included due to errors, but Y and MT need to be included
+################ Limiting to autosome and X was included due to errors, but Y and MT need to be included. Y and MT are
+################ included (include_y_mt) when annotating the variants in a Mosaic project
 ################
 ################
-  # Start the script by extracting the required samples from the vcf, and limiting to the autosome and X chromosomes.
-  # Ensure the correct format is used for the chromosomes. chr_format is False if in the '1' format
+  # Start the script by extracting the required samples from the vcf, and limiting to the autosome and X chromosomes, plus
+  # Y and MT if requested. Ensure the correct format is used for the chromosomes. chr_format is False if in the '1' format
+  chrom_names = [str(x) for x in range(1, 23)] + ['X']
+  if include_y_mt:
+    chrom_names += ['Y', 'M' if chr_format else 'MT']
+  chroms = ','.join(('chr' + x if chr_format else x) for x in chrom_names)
+
+  # The chromosome format used for annotation is "1" for GRCh37 and "chr1" for GRCh38, so rename if necessary
   if resource_info['reference'] == 'GRCh37':
-    if not chr_format:
-      chroms = '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,X'
-      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
-      print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' 2>> $STDERR \\', sep = '', file = bash_file)
-    else:
-      chroms = 'chr1,chr2,chr3,chr4,chr5,chr6,chr7,chr8,chr9,chr10,chr11,chr12,chr13,chr14,chr15,chr16,chr17,chr18,chr19,chr20,chr21,chr22,chrX'
-      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
-      print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' --rename-chrs $CHR_NOCHR_MAP 2>> $STDERR \\', sep = '', file = bash_file)
+    rename = ' --rename-chrs $CHR_NOCHR_MAP' if chr_format else ''
   elif resource_info['reference'] == 'GRCh38':
-    if not chr_format:
-      chroms = '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,X'
-      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
-      print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' --rename-chrs $NOCHR_CHR_MAP 2>> $STDERR \\', sep = '', file = bash_file)
-    else:
-      chroms = 'chr1,chr2,chr3,chr4,chr5,chr6,chr7,chr8,chr9,chr10,chr11,chr12,chr13,chr14,chr15,chr16,chr17,chr18,chr19,chr20,chr21,chr22,chrX'
-      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
-      print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' 2>> $STDERR \\', sep = '', file = bash_file)
+    rename = ' --rename-chrs $NOCHR_CHR_MAP' if not chr_format else ''
+  print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
+  print('  | $BCFTOOLS annotate -x INFO --threads ', threads, rename, ' 2>> $STDERR \\', sep = '', file = bash_file)
 
   # Normalize and decompose the vcf, then extract the variants present in the required samples
   if not sites_only:
@@ -1945,7 +1941,7 @@ def project_variants_pipeline(args, root_path, project, api_store, reference, re
     chr_format = (reference == 'GRCh38')
     bash_filename, bash_file = open_script(working_directory, 1, 'calypso_annotation_pipeline')
     annotated_vcf, _ = bash_resources(args.queue, resource_info, working_directory, bash_file, short_vcf, chr_format, '', lua_filename, toml_filename)
-    annotate_vcf(resource_info, bash_file, chr_format, args.threads, {}, sites_only = True)
+    annotate_vcf(resource_info, bash_file, chr_format, args.threads, {}, sites_only = True, include_y_mt = True)
     print('echo "SNV / Indel annotation completed successfully"', file = bash_file)
     bash_file.close()
     os.popen('chmod +x ' + bash_filename).read()
