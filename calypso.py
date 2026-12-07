@@ -11,6 +11,7 @@ from subprocess import Popen
 from sys import path
 
 import parse_exomiser_variants as exomiser
+import project_variants
 import read_resource_jsons as read_resources
 
 def main():
@@ -69,9 +70,19 @@ def main():
   # Define the tools to be used by Calypso
   resource_info = calypso_tools(resource_info, args.verbose_output)
 
-  # Define paths to be used by Calypso
-  set_working_directory(resource_info['version'], args.directory_prefix)
+  # Define paths to be used by Calypso. Runs using only the project variants use their own directory, so they don't
+  # overwrite the files of a standard run
+  directory_prefix = args.directory_prefix
+  if args.only_use_project_variants and not directory_prefix:
+    directory_prefix = 'project_variants'
+  set_working_directory(resource_info['version'], directory_prefix)
   set_script_identifier(args.project_id)
+
+  # If only the variants already in the project are to be annotated, no vcf files or sample information are used, so
+  # run the project variants pipeline instead
+  if args.only_use_project_variants:
+    project_variants_pipeline(args, root_path, project, api_store, reference, resource_info)
+    return
 
   # Samples with no sequencing data (e.g. relatives added to the pedigree only to connect other family members) can be
   # listed on the command line. These samples are ignored when checking the vcf files and are excluded from the ped file
@@ -457,14 +468,7 @@ def main():
     public_attributes[attribute['uid']] = {'name': attribute['name'], 'id': attribute['id']}
 
   # Read the Mosaic json and validate its contents
-  if not args.mosaic_json:
-    args.mosaic_json = args.data_directory + 'resources_mosaic_' + reference + '.json'
-  if args.verbose_output:
-    print('Using Mosaic resources file: ', args.mosaic_json, sep = '')
-  mosaic_info = read_resources.read_mosaic_json(args.mosaic_json, reference)
-
-  # Check that the Mosaic resource file does not include resources that are not defined in the resources json
-  check_mosaic_resources(mosaic_info, resource_info)
+  mosaic_info = read_mosaic_info(args, reference, resource_info)
 
   # Check that a variant filters file has been supplied. The validity of the file will be checked when it is parsed.
   # For now, it is sufficient that a file exists. If no file is supplied, use the one that should exist in the
@@ -477,37 +481,8 @@ def main():
   if not os.path.exists(args.variant_filters):
     fail('ERROR: The json file describing the preset variant filters does not exist (' + str(args.variant_filters) + ')')
 
-  # Get all the project annotations already in the Mosaic project
-  project_annotations = {}
-  for annotation in project.get_variant_annotations():
-    project_annotations[annotation['uid']] = {'id': annotation['id'], 'name': annotation['name'], 'type': annotation['value_type']}
-
-  # Get all available public annotations
-  public_annotations = {}
-  for annotation in project.get_variant_annotations_to_import():
-    public_annotations[annotation['uid']] = {'name': annotation['name'], 'id': annotation['id'], 'type': annotation['value_type']}
-
-  # Calypso no longer creates private annotations. Resources in the Mosaic resources file with the annotation_type
-  # "private" are skipped
-  private_resources = [resource for resource in mosaic_info['resources'] if mosaic_info['resources'][resource]['annotation_type'] == 'private' and resource != 'variant_quality']
-  if private_resources:
-    warning('Private annotations are no longer created, so the following resources will be skipped: ' + ', '.join(private_resources))
-
-  # Loop over all of the public annotations defined in the Mosaic resources json file and check that they exist
-  # in Mosaic and can be imported. Missing annotations are recorded by resource if they are to be skipped
-  missing_uids = {}
-  for resource in mosaic_info['resources']:
-    if mosaic_info['resources'][resource]['annotation_type'] == 'public':
-
-      # Loop over all the annotations required for this resource
-      for annotation in mosaic_info['resources'][resource]['annotations']:
-        uid = mosaic_info['resources'][resource]['annotations'][annotation]['uid']
-
-        # If the annotation uid is not in the publicAnnotations dictionary, then this annotation does not exist for
-        # import. Fail and indicate that the resource file may contain errors
-        if uid not in public_annotations:
-          missing_annotation(args, 'Annotation with uid ' + str(uid) + ', for resource ' + str(resource) + ', is not available for import. Check that the uid in the Mosaic resources file is correct')
-          missing_uids.setdefault(resource, []).append(uid)
+  # Get the project and public annotations, and check that the annotations in the Mosaic resources file are available
+  project_annotations, public_annotations, private_resources, missing_uids = check_annotations(args, project, mosaic_info)
 
   # Variant quality is written to the semi-public annotation with the uid variant_quality. Import it into the project
   has_variant_quality = 'variant_quality' in mosaic_info['resources']
@@ -708,48 +683,9 @@ def main():
   print('MOSAIC_JSON=', args.mosaic_json, sep = '', file = tsv_file)
   print('INPUT_TOML=', args.toml, sep = '', file = tsv_file)
 
-  # Loop over all the resources to be uploaded to Mosaic
-  tsv_files = []
-  for resource in mosaic_info['resources']:
-
-    # The HGVS annotations require additional processing to identify the codes corresponding to the MANE transcript
-    # and strip the transcript information from the annotation
-    if resource == 'HGVS':
-
-      # The HGVS tsv requires all of its annotations, so it is skipped if any are missing
-      if resource in missing_uids:
-        warning('Skipping resource HGVS as annotations are missing')
-      else:
-        generate_hgvs_tsv(tsv_file, reference)
-        tsv_files.append('hgvs.tsv')
-
-    # Extract the Variant Quality values for the semi-public variant_quality annotation
-    elif resource == 'variant_quality':
-      if has_variant_quality:
-        generate_variant_quality_tsv(tsv_file, 'variant_quality', mosaic_samples[proband]['vcf_sample_name'])
-        tsv_files.append('variant_quality.tsv')
-
-    # Private annotations are no longer created, so these resources are skipped
-    elif resource in private_resources:
-      pass
-
-    # Annotations to ignore
-    elif resource == 'GQ':
-      pass
-
-    # Remaining resources. Missing annotations are excluded from the tsv, and if all are missing, the resource is skipped
-    else:
-      skip_uids = missing_uids.get(resource, [])
-      if len(skip_uids) == len(mosaic_info['resources'][resource]['annotations']):
-        warning('Skipping resource ' + str(resource) + ' as all of its annotations are missing')
-      else:
-        tsv_files.append(generate_annotation_tsv(tsv_file, resource, reference, skip_uids))
-
-  # The structured MANE protein effects (transcript, residue, amino acids) used to find variants with the same protein
-  # change (Mosaic #7263). GRCh38 only, as MANE is GRCh38 only. The tsv is not added to tsv_files: it is not an
-  # annotation upload, and it will be uploaded once Mosaic's protein effects upload endpoint exists
-  if reference == 'GRCh38':
-    generate_protein_effects_tsv(tsv_file, resource_info['toolsPath'])
+  # Write the commands to generate a tsv for each resource to be uploaded to Mosaic
+  variant_quality_sample = mosaic_samples[proband]['vcf_sample_name'] if has_variant_quality else False
+  tsv_files = write_annotation_tsv_commands(tsv_file, mosaic_info, missing_uids, private_resources, reference, resource_info, variant_quality_sample)
 
   # Generate a single SV / CNV tsv. No tsv is generated if there are no annotations, so it is only uploaded if it exists
   sv_tsv = 'SV_SVAF.tsv'
@@ -776,39 +712,7 @@ def main():
   # 3. Set the default annotations for the project
   # 4. Set up required variant filters
   # 5. Add and set project attributes
-  if 'remove' in mosaic_info:
-
-    # Loop over the annotations to remove, get the annotation id, and remove them from the project
-    for uid in mosaic_info['remove']:
-      if uid in project_annotations:
-        project.delete_variant_annotation(project_annotations[uid]['id'])
-
-  # Loop over all of the resources in the Mosaic resources file and get all of the annotation uids to import.
-  # Only public attributes can be imported
-  for resource in mosaic_info['resources']:
-    if mosaic_info['resources'][resource]['annotation_type'] == 'public':
-
-      # Loop over all the annotations required for this resource
-      for annotation in mosaic_info['resources'][resource]['annotations']:
-        uid = mosaic_info['resources'][resource]['annotations'][annotation]['uid']
-
-        # Check if the annotation is already in the target project. If not, import the annotation and update the
-        # projectAnnotations dictionary. Skip annotations that are not available
-        if uid in missing_uids.get(resource, []):
-          continue
-        if uid not in project_annotations:
-          project.post_import_annotation(public_annotations[uid]['id'])
-          project_annotations[uid] = {'id': public_annotations[uid]['id'], 'name': public_annotations[uid]['name'], 'type': public_annotations[uid]['type']}
-
-  # Import any annotations specified in the resource file
-  if 'import_annotations' in mosaic_info:
-    for uid in mosaic_info['import_annotations']:
-      if uid not in project_annotations:
-        if uid not in public_annotations:
-          print('WARNING: resource file requests annotation with uid ', uid, ' be imported, but this is not a public attribut and so is not imported', sep = '')
-        else:
-          project.post_import_annotation(public_annotations[uid]['id'])
-          project_annotations[uid] = {'id': public_annotations[uid]['id'], 'name': public_annotations[uid]['name'], 'type': public_annotations[uid]['type']}
+  import_project_annotations(project, mosaic_info, missing_uids, project_annotations, public_annotations)
 
   # Exomiser is run on the SNV / Indel vcf and, if SV and / or CNV vcfs are supplied, on the filtered SNV / Indel vcf merged
   # with the filtered SV / CNV vcfs. Each is run with and without HPO terms (if the proband has any). The results of each run
@@ -843,49 +747,12 @@ def main():
     if not run['upload']:
       warning('The results of exomiser (' + str(run['description']) + ') will not be uploaded as all of its annotations are missing')
 
-  # Set the projects default annotations. The default annotations are what a new user will see in the table by default
-  # and all users will have the option to reset the annotations table to show only the default annotations
-  default_annotation_ids = []
-
-  # Get the ids of all the default annotations
-  for annotation in mosaic_info['defaultAnnotations']:
-    if annotation in project_annotations:
-      default_annotation_ids.append(project_annotations[annotation]['id'])
-    elif annotation in public_annotations:
-      project.post_import_annotation(public_annotations[annotation]['id'])
-      project_annotations[uid] = {'id': public_annotations[annotation]['id'], 'name': public_annotations[annotation]['name'], 'type': public_annotations[annotation]['type']}
-      default_annotation_ids.append(public_annotations[annotation]['id'])
-
-    # Otherwise, the annotation is not available (e.g. it was a private annotation, which are no longer created)
-    else:
-      warning('Default annotation ' + str(annotation) + ' is not available in the project and will not be set as a default')
-
-  # Set the default annotations in the Mosaic project. This requires the annotation version ids, not the
-  # annotation ids. Use the latest version. If latest isn't set, use default
-  annotation_version_ids = []
-  for annotation in project.get_variant_annotations():
-    if annotation['id'] in default_annotation_ids:
-      latest_annotation_version_id = annotation['latest_annotation_version_id']
-      if not latest_annotation_version_id:
-        for annotation_version in annotation['annotation_versions']:
-          if annotation_version['version'] == 'default':
-            annotation_version_ids.append(annotation_version['id'])
-      else:
-        annotation_version_ids.append(latest_annotation_version_id)
-  project.put_project_settings(selected_variant_annotation_version_ids = annotation_version_ids)
+  # Set the projects default annotations
+  set_default_annotations(project, mosaic_info, project_annotations, public_annotations)
 
   # Generate the script to upload the filtered SNV / Indel and SV / CNV variants, and all the annotation tsvs, to Mosaic
   upload_filename, upload_file = open_script(working_directory, 4, 'calypso_upload_variants_and_annotations')
-  if reference == 'GRCh37':
-    try:
-      annotation_project_id = api_store.get('Project ids', 'annotations_grch37')
-    except:
-      fail('Config file does not contain the project id of project "annotations_grch37"')
-  elif reference == 'GRCh38':
-    try:
-      annotation_project_id = api_store.get('Project ids', 'annotations_grch38')
-    except:
-      fail('Config file does not contain the project id of project "annotations_grch38"')
+  annotation_project_id = get_annotation_project_id(api_store, reference)
   print('API_CLIENT=', args.api_client, sep = '', file = upload_file)
   print('CONFIG=', args.client_config, sep = '', file = upload_file)
   print('WORKINGPATH=', working_directory, sep = '', file = upload_file)
@@ -916,23 +783,7 @@ def main():
     print('-v $SV_VCF ', file = upload_file)
 
   # Upload the annotation tsvs
-  print(file = upload_file)
-  print('UPLOAD_SCRIPT=$API_CLIENT/variant_annotations/upload_annotations.py', sep = '', file = upload_file)
-  for tsv in tsv_files:
-    print(file = upload_file)
-    print('# Upload ', tsv, ' annotations', sep = '', file = upload_file)
-    print('TSV=$WORKINGPATH/', tsv, sep = '', file = upload_file)
-    print('python3 $UPLOAD_SCRIPT ', end = '', file = upload_file)
-    print('-a $API_CLIENT ', end = '', file = upload_file)
-    print('-c $CONFIG ', end = '', file = upload_file)
-
-    # Semi-public annotations (variant quality) are posted to the case project, all others are posted to the
-    # annotation project
-    if tsv == 'variant_quality.tsv':
-      print('-p ', args.project_id, ' ', sep = '', end = '', file = upload_file)
-    else:
-      print('-p ', annotation_project_id, ' ', sep = '', end = '', file = upload_file)
-    print('-t $TSV', sep = '', file = upload_file)
+  write_annotation_upload_commands(upload_file, tsv_files, annotation_project_id, args.project_id)
 
   # Upload the SV / CNV tsv, if one was generated, and set the SV variant filters
   if filtered_sv_vcf:
@@ -1046,6 +897,9 @@ def parse_command_line():
   case_arguments.add_argument('--ped', '-e', required = False, metavar = 'string', help = 'The pedigree file for the family. Not required for singletons')
   mosaic_arguments.add_argument('--project_id', '-p', required = True, metavar = 'string', help = 'The project id that variants will be uploaded to')
 
+  # Annotate the variants already in the Mosaic project, instead of variants from vcf files
+  input_files.add_argument('--only_use_project_variants', '-pv', required = False, action = 'store_true', help = 'Annotate the variants already in the Mosaic project and upload the annotations. No vcf files are used, and no filtering or exomiser steps are performed')
+
   # Input vcf files
   input_files.add_argument('--input_vcf', '-i', required = False, metavar = 'string', help = 'The input vcf file to annotate')
   input_files.add_argument('--sv_vcf', '-sv', required = False, metavar = 'string', help = 'The input SV vcf file')
@@ -1118,6 +972,16 @@ def check_arguments(args, root_path):
   # Check that the api_client directory exists
   if args.api_client[-1] != '/': args.api_client += '/'
   if not os.path.exists(args.api_client): fail('ERROR: The api client directory does not exist (' + str(args.api_client) + ')')
+
+  # When only the project variants are annotated, the variants come from Mosaic, so input vcfs cannot be supplied. Options
+  # that only apply to samples, filtering, or exomiser are ignored
+  if args.only_use_project_variants:
+    vcf_arguments = [name for name, value in [('--input_vcf', args.input_vcf), ('--sv_vcf', args.sv_vcf), ('--cnv_vcf', args.cnv_vcf)] if value]
+    if vcf_arguments:
+      fail('--only_use_project_variants (-pv) annotates the variants in the Mosaic project, so cannot be used with: ' + ', '.join(vcf_arguments))
+    ignored_arguments = [name for name, value in [('--ped', args.ped), ('--hpo', args.hpo), ('--non_sequenced_samples', args.non_sequenced_samples), ('--variant_filters', args.variant_filters), ('--sv_filters_json', args.sv_filters_json), ('--exomiser_filters_json', args.exomiser_filters_json), ('--exomiser_filtered_vcf', args.exomiser_filtered_vcf), ('--gnomad_4_1', args.gnomad_4_1), ('--skip_annotation', args.skip_annotation), ('--udn', args.udn), ('--ignore_vcf_ref_check', args.ignore_vcf_ref_check)] if value]
+    if ignored_arguments:
+      warning('The following arguments are not used with --only_use_project_variants (-pv) and will be ignored: ' + ', '.join(ignored_arguments))
 
 # Create a directory where all Calypso associated files will be stored
 def set_working_directory(version, prefix):
@@ -1232,6 +1096,212 @@ def check_mosaic_resources(mosaic_info, resource_info):
 
 
 
+
+
+
+
+
+
+
+
+
+######
+###### Following are routines for setting up annotations in the Mosaic project, shared by all modes
+######
+
+# Read the Mosaic resources json, which defines the annotations to upload to Mosaic
+def read_mosaic_info(args, reference, resource_info):
+  if not args.mosaic_json:
+    args.mosaic_json = args.data_directory + 'resources_mosaic_' + reference + '.json'
+  if args.verbose_output:
+    print('Using Mosaic resources file: ', args.mosaic_json, sep = '')
+  mosaic_info = read_resources.read_mosaic_json(args.mosaic_json, reference)
+
+  # Check that the Mosaic resource file does not include resources that are not defined in the resources json
+  check_mosaic_resources(mosaic_info, resource_info)
+
+  return mosaic_info
+
+# Get the annotations already in the project and those available for import, and check that the public annotations
+# in the Mosaic resources file are available. Missing annotations are recorded by resource so they can be skipped
+def check_annotations(args, project, mosaic_info):
+
+  # Get all the project annotations already in the Mosaic project
+  project_annotations = {}
+  for annotation in project.get_variant_annotations():
+    project_annotations[annotation['uid']] = {'id': annotation['id'], 'name': annotation['name'], 'type': annotation['value_type']}
+
+  # Get all available public annotations
+  public_annotations = {}
+  for annotation in project.get_variant_annotations_to_import():
+    public_annotations[annotation['uid']] = {'name': annotation['name'], 'id': annotation['id'], 'type': annotation['value_type']}
+
+  # Calypso no longer creates private annotations. Resources in the Mosaic resources file with the annotation_type
+  # "private" are skipped
+  private_resources = [resource for resource in mosaic_info['resources'] if mosaic_info['resources'][resource]['annotation_type'] == 'private' and resource != 'variant_quality']
+  if private_resources:
+    warning('Private annotations are no longer created, so the following resources will be skipped: ' + ', '.join(private_resources))
+
+  # Loop over all of the public annotations defined in the Mosaic resources json file and check that they exist
+  # in Mosaic and can be imported
+  missing_uids = {}
+  for resource in mosaic_info['resources']:
+    if mosaic_info['resources'][resource]['annotation_type'] == 'public':
+
+      # Loop over all the annotations required for this resource
+      for annotation in mosaic_info['resources'][resource]['annotations']:
+        uid = mosaic_info['resources'][resource]['annotations'][annotation]['uid']
+
+        # If the annotation uid is not in the publicAnnotations dictionary, then this annotation does not exist for
+        # import. Fail and indicate that the resource file may contain errors
+        if uid not in public_annotations:
+          missing_annotation(args, 'Annotation with uid ' + str(uid) + ', for resource ' + str(resource) + ', is not available for import. Check that the uid in the Mosaic resources file is correct')
+          missing_uids.setdefault(resource, []).append(uid)
+
+  return project_annotations, public_annotations, private_resources, missing_uids
+
+# Remove unwanted annotations from the project and import the public annotations defined in the Mosaic resources
+# file. project_annotations is updated with the imported annotations
+def import_project_annotations(project, mosaic_info, missing_uids, project_annotations, public_annotations):
+  if 'remove' in mosaic_info:
+
+    # Loop over the annotations to remove, get the annotation id, and remove them from the project
+    for uid in mosaic_info['remove']:
+      if uid in project_annotations:
+        project.delete_variant_annotation(project_annotations[uid]['id'])
+
+  # Loop over all of the resources in the Mosaic resources file and get all of the annotation uids to import.
+  # Only public attributes can be imported
+  for resource in mosaic_info['resources']:
+    if mosaic_info['resources'][resource]['annotation_type'] == 'public':
+
+      # Loop over all the annotations required for this resource
+      for annotation in mosaic_info['resources'][resource]['annotations']:
+        uid = mosaic_info['resources'][resource]['annotations'][annotation]['uid']
+
+        # Check if the annotation is already in the target project. If not, import the annotation and update the
+        # projectAnnotations dictionary. Skip annotations that are not available
+        if uid in missing_uids.get(resource, []):
+          continue
+        if uid not in project_annotations:
+          project.post_import_annotation(public_annotations[uid]['id'])
+          project_annotations[uid] = {'id': public_annotations[uid]['id'], 'name': public_annotations[uid]['name'], 'type': public_annotations[uid]['type']}
+
+  # Import any annotations specified in the resource file
+  if 'import_annotations' in mosaic_info:
+    for uid in mosaic_info['import_annotations']:
+      if uid not in project_annotations:
+        if uid not in public_annotations:
+          print('WARNING: resource file requests annotation with uid ', uid, ' be imported, but this is not a public attribut and so is not imported', sep = '')
+        else:
+          project.post_import_annotation(public_annotations[uid]['id'])
+          project_annotations[uid] = {'id': public_annotations[uid]['id'], 'name': public_annotations[uid]['name'], 'type': public_annotations[uid]['type']}
+
+# Set the projects default annotations. The default annotations are what a new user will see in the table by default
+# and all users will have the option to reset the annotations table to show only the default annotations
+def set_default_annotations(project, mosaic_info, project_annotations, public_annotations):
+  default_annotation_ids = []
+
+  # Get the ids of all the default annotations
+  for annotation in mosaic_info['defaultAnnotations']:
+    if annotation in project_annotations:
+      default_annotation_ids.append(project_annotations[annotation]['id'])
+    elif annotation in public_annotations:
+      project.post_import_annotation(public_annotations[annotation]['id'])
+      project_annotations[annotation] = {'id': public_annotations[annotation]['id'], 'name': public_annotations[annotation]['name'], 'type': public_annotations[annotation]['type']}
+      default_annotation_ids.append(public_annotations[annotation]['id'])
+
+    # Otherwise, the annotation is not available (e.g. it was a private annotation, which are no longer created)
+    else:
+      warning('Default annotation ' + str(annotation) + ' is not available in the project and will not be set as a default')
+
+  # Set the default annotations in the Mosaic project. This requires the annotation version ids, not the
+  # annotation ids. Use the latest version. If latest isn't set, use default
+  annotation_version_ids = []
+  for annotation in project.get_variant_annotations():
+    if annotation['id'] in default_annotation_ids:
+      latest_annotation_version_id = annotation['latest_annotation_version_id']
+      if not latest_annotation_version_id:
+        for annotation_version in annotation['annotation_versions']:
+          if annotation_version['version'] == 'default':
+            annotation_version_ids.append(annotation_version['id'])
+      else:
+        annotation_version_ids.append(latest_annotation_version_id)
+  project.put_project_settings(selected_variant_annotation_version_ids = annotation_version_ids)
+
+# Get the id of the project that public annotations are uploaded to
+def get_annotation_project_id(api_store, reference):
+  key = 'annotations_' + str(reference).lower()
+  try:
+    return api_store.get('Project ids', key)
+  except:
+    fail('Config file does not contain the project id of project "' + key + '"')
+
+# Write the commands to generate a tsv for each resource in the Mosaic resources file. The tsvs are generated from the
+# vcf in $FILTEREDVCF. If variant_quality_sample is set, the variant quality tsv is generated for this sample. Returns the
+# list of tsv files to be uploaded
+def write_annotation_tsv_commands(tsv_file, mosaic_info, missing_uids, private_resources, reference, resource_info, variant_quality_sample):
+  tsv_files = []
+  for resource in mosaic_info['resources']:
+
+    # The HGVS annotations require additional processing to identify the codes corresponding to the MANE transcript
+    # and strip the transcript information from the annotation
+    if resource == 'HGVS':
+
+      # The HGVS tsv requires all of its annotations, so it is skipped if any are missing
+      if resource in missing_uids:
+        warning('Skipping resource HGVS as annotations are missing')
+      else:
+        generate_hgvs_tsv(tsv_file, reference)
+        tsv_files.append('hgvs.tsv')
+
+    # Extract the Variant Quality values for the semi-public variant_quality annotation
+    elif resource == 'variant_quality':
+      if variant_quality_sample:
+        generate_variant_quality_tsv(tsv_file, 'variant_quality', variant_quality_sample)
+        tsv_files.append('variant_quality.tsv')
+
+    # Private annotations are no longer created, so these resources are skipped
+    elif resource in private_resources:
+      pass
+
+    # Annotations to ignore
+    elif resource == 'GQ':
+      pass
+
+    # Remaining resources. Missing annotations are excluded from the tsv, and if all are missing, the resource is skipped
+    else:
+      skip_uids = missing_uids.get(resource, [])
+      if len(skip_uids) == len(mosaic_info['resources'][resource]['annotations']):
+        warning('Skipping resource ' + str(resource) + ' as all of its annotations are missing')
+      else:
+        tsv_files.append(generate_annotation_tsv(tsv_file, resource, reference, skip_uids))
+
+  # The structured MANE protein effects (transcript, residue, amino acids) used to find variants with the same protein
+  # change (Mosaic #7263). GRCh38 only, as MANE is GRCh38 only. The tsv is not added to tsv_files: it is not an
+  # annotation upload, and it will be uploaded once Mosaic's protein effects upload endpoint exists
+  if reference == 'GRCh38':
+    generate_protein_effects_tsv(tsv_file, resource_info['toolsPath'])
+
+  return tsv_files
+
+# Write the commands to upload the annotation tsvs. Semi-public annotations (variant quality) are posted to the case
+# project, all others are posted to the annotation project. The script must define $API_CLIENT, $CONFIG and $WORKINGPATH
+def write_annotation_upload_commands(upload_file, tsv_files, annotation_project_id, project_id):
+  print(file = upload_file)
+  print('UPLOAD_SCRIPT=$API_CLIENT/variant_annotations/upload_annotations.py', sep = '', file = upload_file)
+  for tsv in tsv_files:
+    print(file = upload_file)
+    print('# Upload ', tsv, ' annotations', sep = '', file = upload_file)
+    print('TSV=$WORKINGPATH/', tsv, sep = '', file = upload_file)
+    print('python3 $UPLOAD_SCRIPT ', end = '', file = upload_file)
+    print('-a $API_CLIENT ', end = '', file = upload_file)
+    print('-c $CONFIG ', end = '', file = upload_file)
+    if tsv == 'variant_quality.tsv':
+      print('-p ', project_id, ' ', sep = '', end = '', file = upload_file)
+    else:
+      print('-p ', annotation_project_id, ' ', sep = '', end = '', file = upload_file)
+    print('-t $TSV', sep = '', file = upload_file)
 
 
 
@@ -1448,8 +1518,10 @@ def bash_resources(use_queue, resource_info, working_directory, bash_file, vcf, 
   # Return the name of the filtered vcf file
   return annotated_vcf, filtered_vcf
 
-# Annotate the vcf file using bcftools, vcfanno, and VEP
-def annotate_vcf(resource_info, bash_file, chr_format, threads, samples):
+# Annotate the vcf file using bcftools, vcfanno, and VEP. If sites_only is set, the vcf has no genotypes (e.g. it was built
+# from the variants in a Mosaic project), so the vcf is not subset to samples, and is not normalized, so that the annotated
+# variants match the input variants exactly. The genotype based FORMAT/VAF and HWE tags are not added
+def annotate_vcf(resource_info, bash_file, chr_format, threads, samples, sites_only = False):
 
   # Generate a comma separated list of samples to extract from the vcf file
   sample_list = ''
@@ -1457,6 +1529,7 @@ def annotate_vcf(resource_info, bash_file, chr_format, threads, samples):
     if samples[sample]['vcf_sample_name']:
       sample_list += samples[sample]['vcf_sample_name'] + ','
   sample_list = sample_list.rstrip(',')
+  sample_selection = '' if sites_only else '-a -c 1 -s "' + sample_list + '" '
 
   # Generate the list of annotations to be output from VEP. On GRCh38, the fields needed for the MANE protein effects tsv
   # are appended after the resource json's own fields, so the positions of existing CSQ fields don't change
@@ -1485,28 +1558,31 @@ def annotate_vcf(resource_info, bash_file, chr_format, threads, samples):
   if resource_info['reference'] == 'GRCh37':
     if not chr_format:
       chroms = '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,X'
-      print('$BCFTOOLS view -a -c 1 --threads ', threads, ' -s "', sample_list, '" -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
+      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
       print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' 2>> $STDERR \\', sep = '', file = bash_file)
     else:
       chroms = 'chr1,chr2,chr3,chr4,chr5,chr6,chr7,chr8,chr9,chr10,chr11,chr12,chr13,chr14,chr15,chr16,chr17,chr18,chr19,chr20,chr21,chr22,chrX'
-      print('$BCFTOOLS view -a -c 1 --threads ', threads, ' -s "', sample_list, '" -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
+      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
       print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' --rename-chrs $CHR_NOCHR_MAP 2>> $STDERR \\', sep = '', file = bash_file)
   elif resource_info['reference'] == 'GRCh38':
     if not chr_format:
       chroms = '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,X'
-      print('$BCFTOOLS view -a -c 1 --threads ', threads, ' -s "', sample_list, '" -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
+      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
       print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' --rename-chrs $NOCHR_CHR_MAP 2>> $STDERR \\', sep = '', file = bash_file)
     else:
       chroms = 'chr1,chr2,chr3,chr4,chr5,chr6,chr7,chr8,chr9,chr10,chr11,chr12,chr13,chr14,chr15,chr16,chr17,chr18,chr19,chr20,chr21,chr22,chrX'
-      print('$BCFTOOLS view -a -c 1 --threads ', threads, ' -s "', sample_list, '" -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
+      print('$BCFTOOLS view ', sample_selection, '--threads ', threads, ' -r "', chroms, '" $VCF 2>> $STDERR \\', sep = '', file = bash_file)
       print('  | $BCFTOOLS annotate -x INFO --threads ', threads, ' 2>> $STDERR \\', sep = '', file = bash_file)
 
   # Normalize and decompose the vcf, then extract the variants present in the required samples
-  print('  | $BCFTOOLS norm -m - -w 10000 -f $REF --threads ', threads, ' 2> $STDERR \\', sep = '', file = bash_file)
-  print('  | $BCFTOOLS view -a -c 1 --threads ', threads, ' -s "', sample_list, '" 2>> $STDERR \\', sep = '', file = bash_file)
+  if not sites_only:
+    print('  | $BCFTOOLS norm -m - -w 10000 -f $REF --threads ', threads, ' 2> $STDERR \\', sep = '', file = bash_file)
+    print('  | $BCFTOOLS view -a -c 1 --threads ', threads, ' -s "', sample_list, '" 2>> $STDERR \\', sep = '', file = bash_file)
 
   # Annotate the vcf file using both bcftools csq and vcfanno
-  print('  | $BCFTOOLS csq -f $REF --ncsq 40 -l -g $GFF --threads ', threads, ' 2>> $STDERR \\', sep = '', file = bash_file)
+  # A sites only vcf has no genotypes, so bcftools csq is told to ignore samples and annotate all variants
+  csq_samples = '-s - ' if sites_only else ''
+  print('  | $BCFTOOLS csq -f $REF --ncsq 40 -l ', csq_samples, '-g $GFF --threads ', threads, ' 2>> $STDERR \\', sep = '', file = bash_file)
   print('  | $VCFANNO -lua $LUA -p ', threads, ' $TOML /dev/stdin 2>> $STDERR \\', sep = '', file = bash_file)
 
   # Annotate with VEP unless it is to be ignored
@@ -1543,7 +1619,8 @@ def annotate_vcf(resource_info, bash_file, chr_format, threads, samples):
     print('    2>> $STDERR \\', file = bash_file)
 
   # Add VAF to the FORMAT and HWE to the info field
-  print('  | $BCFTOOLS +fill-tags - -- -t FORMAT/VAF,HWE \\', file = bash_file)
+  if not sites_only:
+    print('  | $BCFTOOLS +fill-tags - -- -t FORMAT/VAF,HWE \\', file = bash_file)
 
   # Output the final vcf file. If the original file had the '1' format (not 'chr1') for chromosomes,
   # ensure the final vcf file is in this format
@@ -1801,6 +1878,221 @@ def queue_header(script, time, cpus, mem = '8G'):
   print('#SBATCH -o calypso_batch.out', file = script)
   print('#SBATCH -e calypso_batch.err', file = script)
   print(file = script)
+
+
+
+
+
+######
+###### Following are routines for annotating the variants already in a Mosaic project
+######
+
+# Annotate the variants already in the Mosaic project. This is for projects with no vcf files: all variants are downloaded
+# from the project, converted into a SNV / Indel vcf and an SV vcf (only if the project has variants of that kind), and
+# annotated with the standard annotation pipelines. No filtering is performed, and tsvs of the annotations are generated
+# and uploaded to Mosaic. The variants themselves are already in the project, so are not uploaded, and no variant filters
+# or exomiser steps are applied. The following scripts are generated:
+#   01: annotate the SNVs / Indels (if the project has any)
+#   02: annotate the SVs / CNVs (if the project has any)
+#   03: generate the annotation tsvs
+#   04: upload the annotation tsvs to Mosaic
+def project_variants_pipeline(args, root_path, project, api_store, reference, resource_info):
+  print('Annotating the variants in Mosaic project ', args.project_id, sep = '')
+
+  # Download all the variants in the project
+  print('Downloading the project variants...', end = '', flush = True)
+  variants_tsv = str(working_directory) + 'project_variants.tsv'
+  try:
+    data = project.get_download_variants_tsv()
+  except Exception as e:
+    fail('Failed to download the variants from project ' + str(args.project_id) + '. Error was: ' + str(e))
+
+  # Older versions of the api client attempt to decode the download as json, and return None
+  if data is None:
+    fail('The variants tsv download from Mosaic was empty. Check that the api client (' + str(args.api_client) + ') returns the raw download from get_download_variants_tsv')
+  if isinstance(data, str):
+    data = data.encode('utf-8')
+  with open(variants_tsv, 'wb') as tsv_file:
+    tsv_file.write(data)
+  print('complete')
+
+  # Convert the variants into vcf files. Either may be False if the project has no variants of that kind
+  vcf_prefix = str(working_directory) + str(script_identifier) + '_project_variants'
+  short_vcf, sv_vcf = project_variants.tsv_to_vcfs(variants_tsv, vcf_prefix, reference, resource_info['tools']['bcftools'])
+
+  # Read the Mosaic resources file and check that the SNV / Indel annotations are available
+  if short_vcf:
+    mosaic_info = read_mosaic_info(args, reference, resource_info)
+    project_annotations, public_annotations, private_resources, missing_uids = check_annotations(args, project, mosaic_info)
+
+  # The SV annotations are defined in the Mosaic SV json
+  if sv_vcf:
+    if not args.mosaic_sv_json:
+      if not resource_info['sv_json']:
+        fail('The project contains SVs, which requires that --mosaic_sv_json (-sm) is set')
+      args.mosaic_sv_json = resource_info['sv_json']
+    sv_mosaic_info = read_resources.read_mosaic_json(args.mosaic_sv_json, reference)
+    sv_project_annotations, sv_public_annotations, _, sv_missing_uids = check_annotations(args, project, sv_mosaic_info)
+    if not short_vcf:
+      project_annotations, public_annotations = sv_project_annotations, sv_public_annotations
+
+  # Generate the script to annotate the SNVs / Indels. The vcf uses the chromosome format of the reference ("chr1" for
+  # GRCh38, "1" for GRCh37), so no chromosome renaming is needed. The vcf has no genotypes, so is annotated as sites only
+  annotated_vcf = False
+  if short_vcf:
+    toml_filename = buildToml(working_directory, resource_info)
+    lua_filename = generate_lua_file(working_directory)
+    chr_format = (reference == 'GRCh38')
+    bash_filename, bash_file = open_script(working_directory, 1, 'calypso_annotation_pipeline')
+    annotated_vcf, _ = bash_resources(args.queue, resource_info, working_directory, bash_file, short_vcf, chr_format, '', lua_filename, toml_filename)
+    annotate_vcf(resource_info, bash_file, chr_format, args.threads, {}, sites_only = True)
+    print('echo "SNV / Indel annotation completed successfully"', file = bash_file)
+    bash_file.close()
+    os.popen('chmod +x ' + bash_filename).read()
+
+  # Generate the script to annotate the SVs / CNVs
+  annotated_sv_vcf = False
+  if sv_vcf:
+    sv_filename, sv_file = open_script(working_directory, 2, 'calypso_sv_annotation_pipeline')
+    annotated_sv_vcf = annotate_project_sv_vcf(sv_file, working_directory, resource_info, sv_vcf, args.queue)
+    sv_file.close()
+    os.popen('chmod +x ' + sv_filename).read()
+
+  # Generate the script to create the annotation tsvs
+  tsv_filename, tsv_file = open_script(working_directory, 3, 'calypso_generate_tsvs')
+  if args.queue:
+    queue_header(tsv_file, '24:00:00', 4)
+  print('set -eou pipefail', file = tsv_file)
+  print(file = tsv_file)
+  if resource_info['toolsPath']:
+    print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = tsv_file)
+  print('WORKINGPATH=', working_directory, sep = '', file = tsv_file)
+  print('cd $WORKINGPATH', file = tsv_file)
+
+  # Check the annotated vcf files exist
+  required_vcfs = []
+  if annotated_vcf:
+    required_vcfs.append(('$WORKINGPATH/' + str(annotated_vcf), script_filename(1, 'calypso_annotation_pipeline')))
+  if annotated_sv_vcf:
+    required_vcfs.append(('$WORKINGPATH/' + str(annotated_sv_vcf), script_filename(2, 'calypso_sv_annotation_pipeline')))
+  print(file = tsv_file)
+  print('# Check the annotated vcf files exist', file = tsv_file)
+  for required_vcf, required_script in required_vcfs:
+    print('if [[ ! -f ', required_vcf, ' ]]; then', sep = '', file = tsv_file)
+    print('  echo "ERROR: ', required_vcf, ' does not exist. Run ', required_script, ' before this script"', sep = '', file = tsv_file)
+    print('  exit 1', file = tsv_file)
+    print('fi', file = tsv_file)
+
+  # SNV / Indel annotation tsvs. No filtering is performed, so the tsvs are generated from the annotated vcf. The tsv
+  # commands read the vcf from $FILTEREDVCF. No variant quality tsv is generated, as there are no genotypes
+  tsv_files = []
+  if annotated_vcf:
+    print(file = tsv_file)
+    print('# Generate tsv files to upload SNV / Indel annotations to Mosaic. No filtering is performed in this mode, so', file = tsv_file)
+    print('# the tsvs are generated from the annotated vcf', file = tsv_file)
+    print('FILTEREDVCF=$WORKINGPATH/', annotated_vcf, sep = '', file = tsv_file)
+    print('GENERATE_TSV=', root_path, '/generate_annotation_tsv.py', sep = '', file = tsv_file)
+    print('GENERATE_HGVS_TSV=', root_path, '/generate_hgvs_annotation_tsv.py', sep = '', file = tsv_file)
+    print('GENERATE_PROTEIN_EFFECTS_TSV=', root_path, '/generate_protein_effects_tsv.py', sep = '', file = tsv_file)
+    print('MOSAIC_JSON=', args.mosaic_json, sep = '', file = tsv_file)
+    print('INPUT_TOML=', args.toml, sep = '', file = tsv_file)
+    tsv_files = write_annotation_tsv_commands(tsv_file, mosaic_info, missing_uids, private_resources, reference, resource_info, False)
+
+  # SV / CNV annotation tsv. No tsv is generated if there are no annotations, so it is only uploaded if it exists
+  sv_tsv = 'SV_SVAF.tsv'
+  if annotated_sv_vcf:
+    print(file = tsv_file)
+    print('# Resource: SV / CNV', file = tsv_file)
+    print('echo "Creating tsv file for SV / CNV..."', file = tsv_file)
+    print('GENERATE_SV_TSV=', root_path, '/generate_sv_annotation_tsv.py', sep = '', file = tsv_file)
+    print('MOSAIC_SV_JSON=', args.mosaic_sv_json, sep = '', file = tsv_file)
+    print('python3 $GENERATE_SV_TSV ', end = '', file = tsv_file)
+    print('-v $WORKINGPATH/', annotated_sv_vcf, ' ', sep = '', end = '', file = tsv_file)
+    print('-o $WORKINGPATH/', sv_tsv, ' ', sep = '', end = '', file = tsv_file)
+    print('-r ', reference, ' ', sep = '', end = '', file = tsv_file)
+    print('-m $MOSAIC_SV_JSON', end = '', file = tsv_file)
+    print(' -s $TOOLPATH' if resource_info['toolsPath'] else '', file = tsv_file)
+  tsv_file.close()
+  os.popen('chmod +x ' + tsv_filename).read()
+
+  # Generate the script to upload the annotation tsvs. The variants are already in the project, so are not uploaded
+  annotation_project_id = get_annotation_project_id(api_store, reference)
+  upload_filename, upload_file = open_script(working_directory, 4, 'calypso_upload_annotations')
+  print('set -eou pipefail', file = upload_file)
+  print(file = upload_file)
+  print('API_CLIENT=', args.api_client, sep = '', file = upload_file)
+  print('CONFIG=', args.client_config, sep = '', file = upload_file)
+  print('WORKINGPATH=', working_directory, sep = '', file = upload_file)
+  write_annotation_upload_commands(upload_file, tsv_files, annotation_project_id, args.project_id)
+  if annotated_sv_vcf:
+    print(file = upload_file)
+    print('# Upload SV / CNV annotations', file = upload_file)
+    print('SV_TSV=$WORKINGPATH/', sv_tsv, sep = '', file = upload_file)
+    print('if [[ -f $SV_TSV ]]; then', file = upload_file)
+    print('  python3 $UPLOAD_SCRIPT -a $API_CLIENT -c $CONFIG -p ', annotation_project_id, ' -t $SV_TSV', sep = '', file = upload_file)
+    print('fi', file = upload_file)
+  upload_file.close()
+  os.popen('chmod +x ' + str(upload_filename)).read()
+
+  # Prepare the project: import the annotations so they are visible in the project, and set the default annotations
+  if short_vcf:
+    import_project_annotations(project, mosaic_info, missing_uids, project_annotations, public_annotations)
+  if sv_vcf:
+    import_project_annotations(project, sv_mosaic_info, sv_missing_uids, project_annotations, public_annotations)
+  if short_vcf:
+    set_default_annotations(project, mosaic_info, project_annotations, public_annotations)
+
+  print('Scripts to annotate the project variants and upload the annotations were written to: ', working_directory, sep = '')
+
+# Write the script to annotate the SV / CNV vcf built from the project variants with svafotate. No filtering is
+# performed. Returns the name of the annotated vcf
+def annotate_project_sv_vcf(script, working_directory, resource_info, sv_vcf, use_queue):
+  annotated_vcf = os.path.basename(sv_vcf).replace('.vcf.gz', '') + '_annotated.vcf'
+
+  # Add the queue information if requested
+  if use_queue:
+    queue_header(script, '10:00:00', 1, '64G')
+  print('set -eou pipefail', file = script)
+  print(file = script)
+
+  # Define the tools, resources, and files
+  print('# Define the tools', file = script)
+  print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = script)
+  print('SVAFOTATE=$TOOLPATH/svafotate', file = script)
+  print('BCFTOOLS=$TOOLPATH/bcftools/bcftools', file = script)
+  print(file = script)
+  print('# Define the resources', file = script)
+  print('DATAPATH=', resource_info['path'], sep = '', file = script)
+  print('SVAFBED=$DATAPATH/', resource_info['resources']['SVAF']['file'], sep = '', file = script)
+  print(file = script)
+  print('# Define the input and output files', file = script)
+  print('WORKINGPATH=', working_directory, sep = '', file = script)
+  print('SV_VCF=', sv_vcf, sep = '', file = script)
+  print('SV_ANNOTATED_VCF=$WORKINGPATH/', annotated_vcf, sep = '', file = script)
+  print('SV_ANNOTATED_VCF_GZ=$WORKINGPATH/', annotated_vcf, '.gz', sep = '', file = script)
+  print('SV_STDOUT=$WORKINGPATH/sv_pipeline.stdout', file = script)
+  print('SV_STDERR=$WORKINGPATH/sv_pipeline.stderr', file = script)
+  print(file = script)
+
+  # Annotate the vcf. The "mis" annotations (overlapping SVs with a different SV type) are required for the CNVs
+  print('echo -n "Annotating SV / CNV VCF..."', file = script)
+  print('$SVAFOTATE annotate -v $SV_VCF \\', file = script)
+  print('  -b $SVAFBED \\', file = script)
+  print('  -f 0.8 \\', file = script)
+  print('  -a mis \\', file = script)
+  print('  -o $SV_ANNOTATED_VCF \\', file = script)
+  print('  > $SV_STDOUT 2> $SV_STDERR', file = script)
+  print('$BCFTOOLS view -O z -o $SV_ANNOTATED_VCF_GZ $SV_ANNOTATED_VCF', file = script)
+  print('$BCFTOOLS index -t $SV_ANNOTATED_VCF_GZ', file = script)
+  print('rm -f $SV_ANNOTATED_VCF', file = script)
+  print('echo "complete"', file = script)
+  print('echo "SV / CNV annotation completed successfully"', file = script)
+
+  return annotated_vcf + '.gz'
+
+
+
+
 
 
 
