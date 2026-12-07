@@ -1081,8 +1081,9 @@ def calypso_tools(resource_info, verbose):
   if verbose:
     print('    ', proc.stderr.readlines()[0].decode().rstrip()[2:], sep = '')
 
-  # vep
-  vepInfo = os.popen(resource_info['tools']['vep']).readlines()
+  # vep. Running vep writes warnings to stderr (e.g. if tabix is not in the PATH, or Perl warnings) that are not relevant
+  # to getting the version, so stderr is discarded
+  vepInfo = subprocess.run(resource_info['tools']['vep'], stdout = subprocess.PIPE, stderr = subprocess.DEVNULL, universal_newlines = True).stdout.splitlines()
   if verbose:
     print('    vep versions:')
     for i in range(5, 9, 1): print('    ', vepInfo[i].rstrip(), sep = '')
@@ -1971,6 +1972,7 @@ def project_variants_pipeline(args, root_path, projects, api_store, reference, r
   # same for all projects, so are only checked using the first project
   if short_vcf:
     mosaic_info = read_mosaic_info(args, reference, resource_info)
+    remove_variant_quality(mosaic_info)
     _, public_annotations, private_resources, missing_uids = check_annotations(args, project, mosaic_info)
 
   # The SV annotations are defined in the Mosaic SV json
@@ -2093,6 +2095,17 @@ def project_variants_pipeline(args, root_path, projects, api_store, reference, r
       set_default_annotations(projects[project_id], mosaic_info, project_annotations, public_annotations)
 
   print('The script to annotate the project variants and upload the annotations is: ', script_name, sep = '')
+
+# The variant quality annotation is calculated from the genotypes, which the project variants do not have. Remove it from
+# the Mosaic resources, so it is not checked, imported, set as a default annotation, or generated
+def remove_variant_quality(mosaic_info):
+  resource = mosaic_info['resources'].pop('variant_quality', None)
+  uids = ['variant_quality']
+  if resource:
+    uids += [info['uid'] for info in resource['annotations'].values()]
+  for key in ['defaultAnnotations', 'import_annotations']:
+    if key in mosaic_info:
+      mosaic_info[key] = [uid for uid in mosaic_info[key] if uid not in uids]
 
 # Write the header for a step of the project variants pipeline. The step number is its position in the list of steps
 def write_step(script, steps, step):
