@@ -5,7 +5,7 @@ filtered here, Exomiser is run per family, and the annotation tsvs are generated
 release rather than once per project. Nothing in Mosaic changes: Mosaic is only read, to check which
 annotations exist. Uploading the variants and tsvs is a later step.
 
-Input: a manifest json (written by the UDN release phase 2, udn_release_phase2.py step 2.3):
+Input: a manifest json (written by the UDN release phase 2, release_2_setup.py step 2.3):
 
   {"release": "DRAGEN_12_26", "reference": "GRCh38",
    "projects": [{"name": "UDN123456", "project_id": 123, "proband": "UDN123456-789",

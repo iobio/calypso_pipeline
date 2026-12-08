@@ -4,6 +4,11 @@ Mosaic, so that no Exomiser annotation is attached to a variant missing from the
 compared as parse_exomiser_variants.py identifies them: short variants by chromosome, position, ref and
 alt; structural variants (symbolic or breakend alts) by chromosome, position and SV type.
 
+Short variants are compared after trimming the bases their alleles share, as bcftools norm does when Mosaic
+loads a vcf (and as Exomiser does): e.g. a complex record 100 ATGAC / AGG is 101 TGAC / GG. So an Exomiser
+variant matches the record it came from however the caller wrote it. Left-alignment is not repeated (it
+needs the reference), so an indel the caller didn't left-align could still differ.
+
 Exits 1, listing (up to 20 of) the missing variants, if any is not found.
 
   python3 check_exomiser_variants.py -v snv.vcf.gz -v sv_filtered.vcf.gz -e run1/x.variants.tsv -e run2/x.variants.tsv
@@ -73,8 +78,21 @@ def variant_key(chrom, pos, ref, alt):
     return (chrom, int(pos), 'SV', 'BND')
   ref = '*' if ref == 'N' else ref
   alt = '*' if alt == 'N' else alt
+  pos = int(pos)
+  if ref != '*' and alt != '*':
+    pos, ref, alt = trim(pos, ref, alt)
 
-  return (chrom, int(pos), ref, alt)
+  return (chrom, pos, ref, alt)
+
+# Trim the bases two alleles share, keeping at least one base in each: first the shared last bases, then
+# the shared first bases (moving the position), as bcftools norm does
+def trim(pos, ref, alt):
+  while len(ref) > 1 and len(alt) > 1 and ref[-1] == alt[-1]:
+    ref, alt = ref[:-1], alt[:-1]
+  while len(ref) > 1 and len(alt) > 1 and ref[0] == alt[0]:
+    ref, alt, pos = ref[1:], alt[1:], pos + 1
+
+  return pos, ref, alt
 
 def fail(message):
   print('ERROR: ', message, sep = '')
