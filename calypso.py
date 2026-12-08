@@ -1822,6 +1822,19 @@ def filter_sv_vcf(sv_output_file, working_directory, resource_info, sv_vcf, cnv_
   # one was supplied, it is still subset to the project samples
   write_vcf_merge(sv_output_file, 'SV and CNV', inputs, 'SV_MERGED_VCF', proband, 'the SV / CNV vcf files', samples)
 
+  # svafotate needs one SVLEN per record. Some callers (e.g. DRAGEN) declare it Number=A (or .), which svafotate reads
+  # as a tuple and fails on, so multiallelic records are split and SVLEN is declared Number=1. grep's output is
+  # discarded rather than using -q, which would stop reading early and fail bcftools (and the pipeline) under pipefail
+  print('if $BCFTOOLS view -h $SV_MERGED_VCF | grep -E \'^##INFO=<ID=SVLEN,Number=(A|R|\\.),\' > /dev/null; then', file = sv_output_file)
+  print('  echo -n "declaring SVLEN Number=1..."', file = sv_output_file)
+  print('  $BCFTOOLS norm -m -any -O z -o $WORKINGPATH/sv_svlen_split.vcf.gz $SV_MERGED_VCF', file = sv_output_file)
+  print('  $BCFTOOLS view -h $WORKINGPATH/sv_svlen_split.vcf.gz | sed -E \'s/^##INFO=<ID=SVLEN,Number=(A|R|\\.),/##INFO=<ID=SVLEN,Number=1,/\' > $WORKINGPATH/sv_svlen_header.txt', file = sv_output_file)
+  print('  $BCFTOOLS reheader -h $WORKINGPATH/sv_svlen_header.txt -o $SV_MERGED_VCF $WORKINGPATH/sv_svlen_split.vcf.gz', file = sv_output_file)
+  print('  $BCFTOOLS index -t -f $SV_MERGED_VCF', file = sv_output_file)
+  print('  rm -f $WORKINGPATH/sv_svlen_split.vcf.gz $WORKINGPATH/sv_svlen_header.txt', file = sv_output_file)
+  print('fi', file = sv_output_file)
+  print(file = sv_output_file)
+
   # Annotate the merged vcf. The "mis" annotations (overlapping SVs with a different SV type) are required for the CNVs,
   # whose SV type is CNV, and add extra fields for the SVs without changing their Max_AF
   print('echo -n "Annotating merged SV / CNV VCF..."', file = sv_output_file)
