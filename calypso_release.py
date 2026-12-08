@@ -1,0 +1,603 @@
+"""
+Generate the Calypso scripts for a release: a batch of families whose SNV / Indel vcfs are already
+annotated and filtered (e.g. the UDN DRAGEN releases), so only the SV / CNV vcfs are annotated and
+filtered here, Exomiser is run per family, and the annotation tsvs are generated once for the whole
+release rather than once per project. Nothing in Mosaic changes: Mosaic is only read, to check which
+annotations exist. Uploading the variants and tsvs is a later step.
+
+Input: a manifest json (written by the UDN release phase 2, udn_release_phase2.py step 2.3):
+
+  {"release": "DRAGEN_12_26", "reference": "GRCh38",
+   "projects": [{"name": "UDN123456", "project_id": 123, "proband": "UDN123456-789",
+                 "snv_vcf": "/path/x.mosaic.vcf.gz",
+                 "snv_samples": ["UDN123456-789", ...],      vcf samples to use, in vcf order
+                 "sv_vcf": "/path/x.sv.vcf.gz" or null,
+                 "cnv_vcf": "/path/x.cnv.vcf.gz" or null,
+                 "sv_rename": {"sv name": "snv name"},     SV / CNV samples named differently from the SNV vcf
+                 "cnv_rename": {...},
+                 "exomiser_ped": "/path/x.exomiser.ped",     the sequenced samples, named as in the SNV vcf
+                 "hpo": ["HP:0001250", ...]}]}               the proband's observed HPO terms
+
+Output, in --output_dir:
+
+  projects/<name>/pipeline.sh   per project, in order, stopping at the first failure:
+                                  1. the SNV vcf, keeping only snv_samples (if the vcf has others)
+                                  2. the SV / CNV vcfs: renamed to the SNV sample names, merged, kept to
+                                     the SNV samples, annotated (svafotate) and filtered (Max_AF < 0.025)
+                                  3. the SNV vcf merged with the filtered SV / CNV vcf, for Exomiser
+                                  4. Exomiser: SNVs / Indels, and SNVs / Indels / SVs, each with and
+                                     without HPO terms
+                                  5. the Exomiser results parsed into the tsvs of their Mosaic annotations
+                                  6. a check that every variant Exomiser reports is in the vcfs that will
+                                     be uploaded (the SNV vcf of step 1 and the filtered SV / CNV vcf)
+                                  7. pipeline.done, listing the files the upload step uses
+  release/snv_tsvs.sh           the sites of every SNV vcf, combined without duplicates, and the
+                                annotation tsvs generated from their (shipped) INFO fields, once
+  release/sv_tsv.sh             the sites of every filtered SV / CNV vcf, combined, and the SV tsv.
+                                Needs every project pipeline to have finished
+  submit.sh                     runs everything: with --queue, sbatch each project pipeline not yet
+                                done, release/snv_tsvs.sh, and release/sv_tsv.sh once the projects
+                                finish; without, runs them in turn
+  generation.json               per project: ready, or the error; and for the release: the annotations
+                                used, those skipped (field not in the vcf, or uid not in Mosaic)
+
+The HGVS annotation is read from the vcf's own CSQ format (the positions of HGVSc and HGVSp in its
+"Format:" header), so a vcf annotated with a shorter CSQ than Calypso's works. The MANE protein
+effects tsv needs VEP fields a shortened CSQ does not have, and is not generated.
+
+Rerunning regenerates the scripts. A project whose pipeline.done exists is left alone unless --force.
+"""
+
+import argparse
+import gzip
+import json
+import os
+import re
+import shlex
+import sys
+
+root_path = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, root_path)
+import calypso as cal
+import parse_exomiser_variants as exomiser
+import read_resource_jsons as read_resources
+
+def main():
+  args = parse_command_line()
+  manifest = read_manifest(args.manifest)
+  reference = manifest['reference']
+  output_dir = os.path.abspath(args.output_dir) + '/'
+  os.makedirs(output_dir + 'projects', exist_ok = True)
+  os.makedirs(output_dir + 'release', exist_ok = True)
+
+  # Resources and tools, as Calypso finds them
+  data_directory, tools_directory = resolve_directories(args)
+  resource_json = args.resource_json or data_directory + 'resources_' + reference + '.json'
+  resource_info = cal.check_resources(reference, data_directory, tools_directory, resource_json)
+  resource_info = read_resources.read_resources(reference, root_path, resource_info, True)
+  resource_info = cal.calypso_tools(resource_info, False)
+  mosaic_json = args.mosaic_json or data_directory + 'resources_mosaic_' + reference + '.json'
+  mosaic_info = read_resources.read_mosaic_json(mosaic_json, reference)
+  mosaic_sv_json = args.mosaic_sv_json or resource_info.get('sv_json')
+  if not mosaic_sv_json:
+    cal.fail('No Mosaic SV json: set --mosaic_sv_json, or "SV json" in the resources json')
+
+  # The annotations available in Mosaic, from the first project (read only)
+  sys.path.append(args.api_client)
+  from mosaic import Mosaic
+  api_mosaic = Mosaic(config_file = args.client_config)
+  projects = manifest['projects']
+  if args.projects:
+    wanted = set(args.projects.split(','))
+    projects = [project for project in projects if project['name'] in wanted]
+  if not projects:
+    cal.fail('No projects to generate scripts for')
+  first = api_mosaic.get_project(projects[0]['project_id'])
+  check_args = argparse.Namespace(ignore_missing_annotations = True)
+  _, public_annotations, private_resources, missing_uids = cal.check_annotations(check_args, first, mosaic_info)
+
+  # Exomiser annotations available in Mosaic, per run suffix
+  exomiser_skip = {}
+  for suffix in exomiser_suffixes:
+    exomiser_skip[suffix] = [field for field in exomiser.exomiser_fields if str(field) + str(suffix) not in public_annotations]
+
+  generation = {'release': manifest['release'], 'reference': reference, 'projects': {}, 'annotations': {}}
+
+  # The per project pipelines
+  for project in projects:
+    project_dir = output_dir + 'projects/' + project['name'] + '/'
+    if os.path.exists(project_dir + 'pipeline.done') and not args.force:
+      generation['projects'][project['name']] = {'status': 'done', 'project_id': project['project_id'], 'detail': 'pipeline.done exists (use --force to regenerate)'}
+      continue
+    try:
+      problems = check_project(project)
+      if problems:
+        raise Exception('; '.join(problems))
+      os.makedirs(project_dir, exist_ok = True)
+      write_project_pipeline(args, project, project_dir, reference, resource_info, exomiser_skip)
+      generation['projects'][project['name']] = {'status': 'ready', 'project_id': project['project_id'], 'script': project_dir + 'pipeline.sh'}
+    except Exception as e:
+      generation['projects'][project['name']] = {'status': 'error', 'project_id': project['project_id'], 'detail': str(e)}
+      cal.warning(project['name'] + ': ' + str(e))
+
+  # The release tsv scripts, from every project in the manifest (not just --projects)
+  all_projects = manifest['projects']
+  write_snv_tsvs_script(args, output_dir, all_projects, reference, resource_info, mosaic_info, private_resources, missing_uids, generation)
+  write_sv_tsv_script(args, output_dir, all_projects, reference, resource_info, mosaic_sv_json)
+  write_submit_script(args, output_dir, all_projects)
+
+  with open(output_dir + 'generation.json', 'w') as generation_file:
+    json.dump(generation, generation_file, indent = 1)
+
+  statuses = {}
+  for name, result in generation['projects'].items():
+    statuses.setdefault(result['status'], []).append(name)
+  print('Projects: ', ', '.join(status + ' ' + str(len(names)) for status, names in sorted(statuses.items())), sep = '')
+  for name in statuses.get('error', []):
+    print('  ERROR ', name, ': ', generation['projects'][name]['detail'], sep = '')
+  skipped = {resource: info for resource, info in generation['annotations'].items() if info.get('skipped')}
+  for resource, info in skipped.items():
+    print('  Annotation ', resource, ': skipping ', ', '.join(info['skipped']), sep = '')
+  print('Run: bash ', output_dir, 'submit.sh', sep = '')
+
+##################
+# Inputs
+##################
+
+def read_manifest(path):
+  try:
+    with open(path) as manifest_file:
+      manifest = json.load(manifest_file)
+  except Exception as e:
+    cal.fail('Failed to read the manifest ' + str(path) + ': ' + str(e))
+  if manifest.get('reference') not in cal.allowed_references:
+    cal.fail('The manifest reference (' + str(manifest.get('reference')) + ') must be one of ' + ', '.join(cal.allowed_references))
+  names = [project['name'] for project in manifest.get('projects') or []]
+  duplicates = sorted({name for name in names if names.count(name) > 1})
+  if duplicates:
+    cal.fail('Projects listed more than once in the manifest: ' + ', '.join(duplicates))
+
+  return manifest
+
+def resolve_directories(args):
+  data_directory = args.data_directory or '/'.join(root_path.split('/')[0:-1]) + '/data/'
+  tools_directory = args.tools_directory or '/'.join(root_path.split('/')[0:-1]) + '/tools/'
+  data_directory = data_directory if data_directory.endswith('/') else data_directory + '/'
+  tools_directory = tools_directory if tools_directory.endswith('/') else tools_directory + '/'
+  if not os.path.isdir(data_directory):
+    cal.fail('The data directory does not exist (' + data_directory + ')')
+  if not os.path.isdir(tools_directory):
+    cal.fail('The tools directory does not exist (' + tools_directory + ')')
+
+  return data_directory, tools_directory
+
+# The problems that stop a project's pipeline being generated
+def check_project(project):
+  problems = []
+  for key in ('snv_vcf', 'exomiser_ped'):
+    if not project.get(key) or not os.path.exists(project[key]):
+      problems.append(key + ' does not exist: ' + str(project.get(key)))
+  for key in ('snv_vcf', 'sv_vcf', 'cnv_vcf'):
+    if project.get(key) and not (os.path.exists(project[key] + '.tbi') or os.path.exists(project[key] + '.csi')):
+      problems.append(key + ' is not indexed: ' + str(project[key]))
+    if key != 'snv_vcf' and project.get(key) and not os.path.exists(project[key]):
+      problems.append(key + ' does not exist: ' + str(project[key]))
+  if not project.get('snv_samples') or project.get('proband') not in project['snv_samples']:
+    problems.append('The proband (' + str(project.get('proband')) + ') is not among the SNV samples')
+  if not problems:
+    vcf_samples = read_vcf_samples(project['snv_vcf'])
+    missing = [sample for sample in project['snv_samples'] if sample not in vcf_samples]
+    if missing:
+      problems.append('The SNV vcf does not have the samples ' + ', '.join(missing))
+
+  return problems
+
+def read_vcf_samples(path):
+  with gzip.open(path, 'rt') as vcf:
+    for line in vcf:
+      if line.startswith('#CHROM'):
+        return line.rstrip('\n').split('\t')[9:]
+      if not line.startswith('#'):
+        break
+
+  return []
+
+# The INFO fields of a vcf, and the CSQ format (the field names in its "Format: a|b|c" description)
+def read_vcf_info(path):
+  fields = {}
+  with gzip.open(path, 'rt') as vcf:
+    for line in vcf:
+      if line.startswith('##INFO=<ID='):
+        name = line[len('##INFO=<ID='):].split(',', 1)[0]
+        fields[name] = line
+      elif not line.startswith('##'):
+        break
+
+  return fields
+
+##################
+# The project pipeline
+##################
+
+exomiser_suffixes = ['_snv_indel_no_hpo', '_snv_indel', '_snv_indel_sv_no_hpo', '_snv_indel_sv']
+
+def write_project_pipeline(args, project, project_dir, reference, resource_info, exomiser_skip):
+  name = project['name']
+  proband = project['proband']
+  has_sv = bool(project.get('sv_vcf') or project.get('cnv_vcf'))
+  hpo = ','.join(project.get('hpo') or [])
+  script_path = project_dir + 'pipeline.sh'
+  script = open(script_path, 'w')
+
+  if args.queue:
+    cal.queue_header(script, '24:00:00', 2, '64G')
+  else:
+    print('#!/usr/bin/env bash', file = script)
+  print('# Calypso release pipeline for ', name, ' (project ', project['project_id'], '), generated by calypso_release.py', sep = '', file = script)
+  print('set -eou pipefail', file = script)
+  print(file = script)
+  print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = script)
+  print('BCFTOOLS=$TOOLPATH/bcftools/bcftools', file = script)
+  print('DATAPATH=', resource_info['path'], sep = '', file = script)
+  print('WORKINGPATH=', project_dir, sep = '', file = script)
+  print('CALYPSO_PATH=', root_path, sep = '', file = script)
+  print('cd $WORKINGPATH', file = script)
+  print('rm -f $WORKINGPATH/pipeline.done', file = script)
+  print('# Outputs of an earlier, failed run (Calypso\'s SV steps index without overwriting)', file = script)
+  print('rm -f $WORKINGPATH/', proband, '_sv_cnv_* $WORKINGPATH/', proband, '_snv_indel_sv_merged.vcf.gz* $WORKINGPATH/', proband, '_sv_for_merge.vcf.gz* $WORKINGPATH/merge_*', sep = '', file = script)
+  print(file = script)
+
+  # 1. The SNV vcf with only the samples to use. If the vcf has exactly these samples, it is used as it is
+  snv_vcf = project['snv_vcf']
+  vcf_samples = read_vcf_samples(snv_vcf)
+  print('# 1. The SNV / Indel vcf', file = script)
+  if vcf_samples == project['snv_samples']:
+    print('SNV_VCF=', snv_vcf, sep = '', file = script)
+  else:
+    print('SNV_VCF=$WORKINGPATH/', proband, '_snv.vcf.gz', sep = '', file = script)
+    print('echo -n "Keeping the samples ', ','.join(project['snv_samples']), ' of the SNV / Indel vcf..."', sep = '', file = script)
+    print('$BCFTOOLS view -s ', ','.join(project['snv_samples']), ' -c 1 -O z -o $SNV_VCF ', snv_vcf, sep = '', file = script)
+    print('$BCFTOOLS index -t -f $SNV_VCF', file = script)
+    print('echo "complete"', file = script)
+  print(file = script)
+
+  # 2. The SV / CNV vcfs: renamed to the SNV names where needed, then Calypso's SV pipeline, which merges them,
+  # keeps the SNV samples, annotates and filters them, and removes the chr prefix
+  filtered_sv_vcf = None
+  if has_sv:
+    print('# 2. The SV / CNV vcfs', file = script)
+    inputs = {}
+    for kind in ('sv', 'cnv'):
+      path = project.get(kind + '_vcf')
+      if not path:
+        inputs[kind] = False
+        continue
+      rename = project.get(kind + '_rename') or {}
+      if rename:
+        names_file = project_dir + kind + '_rename.txt'
+        with open(names_file, 'w') as names:
+          names.write(''.join(old + ' ' + new + '\n' for old, new in rename.items()))
+        renamed = project_dir + proband + '_' + kind + '_renamed.vcf.gz'
+        print('$BCFTOOLS reheader -s ', names_file, ' -o ', renamed, ' ', path, sep = '', file = script)
+        print('$BCFTOOLS index -t -f ', renamed, sep = '', file = script)
+        inputs[kind] = renamed
+      else:
+        inputs[kind] = path
+    filtered_sv_vcf = cal.filter_sv_vcf(script, project_dir, resource_info, inputs['sv'], inputs['cnv'], ','.join(project['snv_samples']), proband, False)
+    print('SV_FILTERED_VCF=$WORKINGPATH/', filtered_sv_vcf, sep = '', file = script)
+    print(file = script)
+
+    # 3. The SNV vcf merged with the filtered SV / CNV vcf, for Exomiser. The SV pipeline removes the chr prefix, so
+    # it is restored if the SNV vcf uses it
+    print('# 3. Merge the SNV / Indel and filtered SV / CNV vcfs for Exomiser', file = script)
+    print('MERGED_VCF=$WORKINGPATH/', proband, '_snv_indel_sv_merged.vcf.gz', sep = '', file = script)
+    print('SV_FOR_MERGE=$WORKINGPATH/', proband, '_sv_for_merge.vcf.gz', sep = '', file = script)
+    print('if $BCFTOOLS view -h $SNV_VCF | grep -q "^##contig=<ID=chr"; then', file = script)
+    print('  $BCFTOOLS annotate --rename-chrs $DATAPATH/nochr_chr_map.txt -O z -o $SV_FOR_MERGE $SV_FILTERED_VCF', file = script)
+    print('else', file = script)
+    print('  cp $SV_FILTERED_VCF $SV_FOR_MERGE', file = script)
+    print('fi', file = script)
+    print('$BCFTOOLS index -t -f $SV_FOR_MERGE', file = script)
+    cal.write_vcf_merge(script, 'SNV / Indel and SV / CNV', [{'variable': 'SNV_VCF', 'name': 'snv'}, {'variable': 'SV_FOR_MERGE', 'name': 'sv'}], 'MERGED_VCF', proband, 'the SNV / Indel and SV / CNV vcf files')
+    print('rm -f $SV_FOR_MERGE $SV_FOR_MERGE.tbi', file = script)
+    print(file = script)
+
+  # 4. Exomiser. The yml files hold the vcf paths, so the runs on the SNV vcf use its final path
+  runs = [{'suffix': '_snv_indel_no_hpo', 'merged': False, 'hpo': False, 'description': 'SNVs / Indels, no HPO terms'}]
+  if hpo:
+    runs.append({'suffix': '_snv_indel', 'merged': False, 'hpo': hpo, 'description': 'SNVs / Indels'})
+  if has_sv:
+    runs.append({'suffix': '_snv_indel_sv_no_hpo', 'merged': True, 'hpo': False, 'description': 'SNVs / Indels / SVs, no HPO terms'})
+    if hpo:
+      runs.append({'suffix': '_snv_indel_sv', 'merged': True, 'hpo': hpo, 'description': 'SNVs / Indels / SVs'})
+  snv_path = snv_vcf if vcf_samples == project['snv_samples'] else project_dir + proband + '_snv.vcf.gz'
+  merged_path = project_dir + proband + '_snv_indel_sv_merged.vcf.gz'
+  analysis_ymls = {}
+  cal.application_properties(project_dir, reference)
+  for run in runs:
+    run['sample_yml'] = cal.generate_sample_yml(project_dir, proband, reference, merged_path if run['merged'] else snv_path, project['exomiser_ped'], run['hpo'], run['suffix'])
+    if bool(run['hpo']) not in analysis_ymls:
+      analysis_ymls[bool(run['hpo'])] = cal.generate_analysis_yml(project_dir, bool(run['hpo']))
+    run['analysis_yml'] = analysis_ymls[bool(run['hpo'])]
+    run['output_yml'] = cal.generate_output_yml(project_dir, proband, run['suffix'])
+    run['skip_fields'] = exomiser_skip.get(run['suffix'], [])
+    run['upload'] = len(run['skip_fields']) < len(exomiser.exomiser_fields)
+  print('# 4. Exomiser', file = script)
+  print('EXOMISER=', resource_info['toolsPath'], 'exomiser-cli-', cal.exomiser_version, '/exomiser-cli-', cal.exomiser_version, '.jar', sep = '', file = script)
+  print('module load openjdk/23.0.1', file = script)
+  for run in runs:
+    run_name = run['suffix'].lstrip('_').upper()
+    print('echo -n "Running exomiser (', run['description'], ')..."', sep = '', file = script)
+    print('if ! java -jar $EXOMISER analyse --sample $WORKINGPATH/', run['sample_yml'], ' --analysis $WORKINGPATH/', run['analysis_yml'], ' --output $WORKINGPATH/', run['output_yml'],
+          ' > $WORKINGPATH/exomiser', run['suffix'], '.stdout 2> $WORKINGPATH/exomiser', run['suffix'], '.stderr; then', sep = '', file = script)
+    print('  echo "Exomiser failed (', run['description'], '). See $WORKINGPATH/exomiser', run['suffix'], '.stderr"', sep = '', file = script)
+    print('  exit 1', file = script)
+    print('fi', file = script)
+    print('echo "complete"', file = script)
+  print(file = script)
+
+  # 5. The Exomiser results as tsvs of their Mosaic annotations
+  print('# 5. Parse the Exomiser results', file = script)
+  exomiser_tsvs = []
+  for run in runs:
+    if not run['upload']:
+      print('echo "Not parsing exomiser (', run['description'], '): none of its annotations are in Mosaic"', sep = '', file = script)
+      continue
+    print('python3 $CALYPSO_PATH/parse_exomiser_variants.py -i $WORKINGPATH/exomiser_results', run['suffix'], '/', proband, '.variants.tsv -o $WORKINGPATH/exomiser', run['suffix'], '.tsv -s ', run['suffix'],
+          (' -k ' + ','.join(run['skip_fields']) if run['skip_fields'] else ''), ' -v ', cal.exomiser_annotation_version, sep = '', file = script)
+    exomiser_tsvs.append('exomiser' + run['suffix'] + '.tsv')
+  print(file = script)
+
+  # 6. Every variant Exomiser reports must be in the vcfs that will be uploaded
+  print('# 6. Check that every variant in the Exomiser results will be uploaded', file = script)
+  check = 'python3 $CALYPSO_PATH/check_exomiser_variants.py -b $BCFTOOLS -v $SNV_VCF' + (' -v $SV_FILTERED_VCF' if has_sv else '')
+  for run in runs:
+    check += ' -e $WORKINGPATH/exomiser_results' + run['suffix'] + '/' + proband + '.variants.tsv'
+  print(check, file = script)
+  print(file = script)
+
+  # 7. Done: record the files the upload step uses
+  print('# 7. Done', file = script)
+  print('{', file = script)
+  print('  printf "snv_vcf\\t%s\\n" "$SNV_VCF"', file = script)
+  if has_sv:
+    print('  printf "sv_vcf\\t%s\\n" "$SV_FILTERED_VCF"', file = script)
+  for tsv in exomiser_tsvs:
+    print('  printf "exomiser_tsv\\t%s\\n" "$WORKINGPATH/', tsv, '"', sep = '', file = script)
+  print('} > $WORKINGPATH/pipeline.done', file = script)
+  print('echo "Pipeline for ', name, ' completed"', sep = '', file = script)
+  script.close()
+  os.chmod(script_path, 0o755)
+
+##################
+# Release tsvs
+##################
+
+def write_snv_tsvs_script(args, output_dir, projects, reference, resource_info, mosaic_info, private_resources, missing_uids, generation):
+  release_dir = output_dir + 'release/'
+  vcfs = sorted({project['snv_vcf'] for project in projects if project.get('snv_vcf')})
+  with open(release_dir + 'snv_vcfs.txt', 'w') as vcf_list:
+    vcf_list.write(''.join(vcf + '\n' for vcf in vcfs))
+
+  # The INFO fields the vcfs carry (from the first readable vcf; the vcfs of a release are annotated alike)
+  info_fields = {}
+  for vcf in vcfs:
+    if os.path.exists(vcf):
+      info_fields = read_vcf_info(vcf)
+      break
+  if not info_fields:
+    cal.fail('None of the SNV vcfs could be read')
+
+  # The Mosaic json with the HGVS positions taken from this vcf's CSQ format
+  release_mosaic_json = release_dir + 'mosaic_resources_release.json'
+  hgvs = write_release_mosaic_json(args, reference, info_fields, release_mosaic_json, generation)
+
+  script_path = release_dir + 'snv_tsvs.sh'
+  script = open(script_path, 'w')
+  if args.queue:
+    cal.queue_header(script, '24:00:00', 2, '32G')
+  else:
+    print('#!/usr/bin/env bash', file = script)
+  print('# The annotation tsvs for every SNV / Indel of the release, generated by calypso_release.py', file = script)
+  print('set -eou pipefail', file = script)
+  print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = script)
+  print('BCFTOOLS=$TOOLPATH/bcftools/bcftools', file = script)
+  print('CALYPSO_PATH=', root_path, sep = '', file = script)
+  print('WORKINGPATH=', release_dir, sep = '', file = script)
+  print('MOSAIC_JSON=', release_mosaic_json, sep = '', file = script)
+  print('INPUT_TOML=', args.toml, sep = '', file = script)
+  print('SITES=$WORKINGPATH/release_snv_sites.vcf.gz', file = script)
+  print('cd $WORKINGPATH', file = script)
+  print('rm -f snv_tsvs.done', file = script)
+  print('mkdir -p sites', file = script)
+  print(file = script)
+  print('# The sites of every SNV / Indel vcf, without genotypes, combined without duplicates', file = script)
+  print('echo -n "Combining the SNV / Indel sites..."', file = script)
+  print('rm -f sites/list.txt', file = script)
+  print('n=0', file = script)
+  print('while read -r VCF; do', file = script)
+  print('  n=$((n + 1))', file = script)
+  print('  $BCFTOOLS view -G -O z -o sites/$n.vcf.gz "$VCF"', file = script)
+  print('  $BCFTOOLS index -t -f sites/$n.vcf.gz', file = script)
+  print('  echo sites/$n.vcf.gz >> sites/list.txt', file = script)
+  print('done < snv_vcfs.txt', file = script)
+  print('$BCFTOOLS concat -a -d exact -f sites/list.txt -O z -o $SITES', file = script)
+  print('$BCFTOOLS index -t -f $SITES', file = script)
+  print('rm -rf sites', file = script)
+  print('echo "complete"', file = script)
+  print(file = script)
+
+  # A tsv per resource from the fields the vcf carries
+  tsvs = []
+  for resource in mosaic_info['resources']:
+    if resource in ('HGVS', 'variant_quality', 'GQ') or resource in private_resources:
+      continue
+    annotations = mosaic_info['resources'][resource]['annotations']
+    not_in_vcf = [annotation for annotation in annotations if annotation not in info_fields]
+    not_in_mosaic = [annotations[annotation]['uid'] for annotation in annotations if annotations[annotation]['uid'] in missing_uids.get(resource, [])]
+    skip_uids = sorted(set(not_in_mosaic) | {annotations[annotation]['uid'] for annotation in not_in_vcf})
+    used = [annotation for annotation in annotations if annotations[annotation]['uid'] not in skip_uids]
+    generation['annotations'][resource] = {'used': used, 'skipped': [annotation + (' (not in the vcf)' if annotation in not_in_vcf else ' (uid not in Mosaic)') for annotation in annotations if annotations[annotation]['uid'] in skip_uids]}
+    if not used:
+      continue
+    tsv = resource + '.tsv'
+    print('echo -n "Creating tsv file for ', resource, '..."', sep = '', file = script)
+    print('python3 $CALYPSO_PATH/generate_annotation_tsv.py -i $SITES -o ', tsv, ' -e ', shlex.quote(resource), ' -r ', reference, ' -m $MOSAIC_JSON',
+          (' -k ' + ','.join(skip_uids) if skip_uids else ''), ' -s $TOOLPATH', sep = '', file = script)
+    print('echo "complete"', file = script)
+    tsvs.append(tsv)
+
+  # HGVS
+  if hgvs:
+    print('echo -n "Creating tsv file for HGVS..."', file = script)
+    print('python3 $CALYPSO_PATH/generate_hgvs_annotation_tsv.py -i $SITES -r "', reference, '" -m $MOSAIC_JSON -s $TOOLPATH -t $INPUT_TOML', sep = '', file = script)
+    print('echo "complete"', file = script)
+    tsvs.append('hgvs.tsv')
+  print(file = script)
+  print('printf "%s\\n" ', ' '.join(tsvs), ' > snv_tsvs.done', sep = '', file = script)
+  print('echo "SNV / Indel annotation tsvs completed"', file = script)
+  script.close()
+  os.chmod(script_path, 0o755)
+
+# Copy the Mosaic json, setting the HGVS positions to those of HGVSc and HGVSp in this vcf's CSQ format.
+# Returns True if the HGVS tsv can be generated
+def write_release_mosaic_json(args, reference, info_fields, path, generation):
+  data_directory, _ = resolve_directories(args)
+  source = args.mosaic_json or data_directory + 'resources_mosaic_' + reference + '.json'
+  with open(source) as source_file:
+    data = json.load(source_file)
+  resources = data.get('resources') or {}
+  hgvs = resources.get('HGVS')
+  usable = False
+  if not hgvs:
+    generation['annotations']['HGVS'] = {'used': [], 'skipped': ['all (no HGVS resource in the Mosaic json)']}
+  else:
+    info_field = hgvs.get('info_field', 'CSQ')
+    header = info_fields.get(info_field)
+    match = re.search(r'Format: ([^"]+)"', header or '')
+    if not match:
+      generation['annotations']['HGVS'] = {'used': [], 'skipped': ['all (the vcf has no ' + info_field + ' with a Format)']}
+    else:
+      csq_fields = match.group(1).strip().split(hgvs.get('delimiter', '|'))
+      positions = {}
+      for annotation, details in (hgvs.get('annotations') or {}).items():
+        wanted = 'HGVSp' if 'hgvsp' in annotation.lower() or 'hgvsp' in str(details.get('uid', '')).lower() else 'HGVSc'
+        if wanted in csq_fields:
+          details['position'] = csq_fields.index(wanted) + 1
+          positions[annotation] = wanted + ' at ' + str(details['position'])
+      usable = len(positions) == len(hgvs.get('annotations') or {}) and len(positions) == 2
+      generation['annotations']['HGVS'] = {'used': [annotation + ' (' + where + ')' for annotation, where in positions.items()] if usable else [],
+                                            'skipped': [] if usable else ['all (HGVSc / HGVSp not both in the ' + info_field + ' format: ' + '|'.join(csq_fields) + ')']}
+  with open(path, 'w') as output:
+    json.dump(data, output, indent = 2)
+
+  return usable
+
+def write_sv_tsv_script(args, output_dir, projects, reference, resource_info, mosaic_sv_json):
+  release_dir = output_dir + 'release/'
+  script_path = release_dir + 'sv_tsv.sh'
+  sv_projects = [project for project in projects if project.get('sv_vcf') or project.get('cnv_vcf')]
+  with open(release_dir + 'sv_projects.txt', 'w') as project_list:
+    project_list.write(''.join(output_dir + 'projects/' + project['name'] + '\n' for project in sv_projects))
+  script = open(script_path, 'w')
+  if args.queue:
+    cal.queue_header(script, '10:00:00', 1, '32G')
+  else:
+    print('#!/usr/bin/env bash', file = script)
+  print('# The SV / CNV annotation tsv for every filtered SV / CNV of the release, generated by calypso_release.py', file = script)
+  print('set -eou pipefail', file = script)
+  print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = script)
+  print('BCFTOOLS=$TOOLPATH/bcftools/bcftools', file = script)
+  print('CALYPSO_PATH=', root_path, sep = '', file = script)
+  print('WORKINGPATH=', release_dir, sep = '', file = script)
+  print('MOSAIC_SV_JSON=', mosaic_sv_json, sep = '', file = script)
+  print('SITES=$WORKINGPATH/release_sv_sites.vcf.gz', file = script)
+  print('cd $WORKINGPATH', file = script)
+  print('rm -f sv_tsv.done sv_vcfs.tmp', file = script)
+  print(file = script)
+  print('# Every project with SVs / CNVs must have finished its pipeline', file = script)
+  print('rm -f sv_sites_list.txt', file = script)
+  print('missing=0', file = script)
+  print('while read -r DIR; do', file = script)
+  print('  SV=$(awk -F "\\t" \'$1 == "sv_vcf" { print $2 }\' "$DIR/pipeline.done" 2>/dev/null || true)', file = script)
+  print('  if [[ -z "$SV" ]]; then echo "Not finished: $DIR"; missing=$((missing + 1)); continue; fi', file = script)
+  print('  echo "$SV" >> sv_vcfs.tmp', file = script)
+  print('done < sv_projects.txt', file = script)
+  print('if [[ $missing -gt 0 ]]; then echo "ERROR: $missing project pipelines have not finished"; rm -f sv_vcfs.tmp; exit 1; fi', file = script)
+  print(file = script)
+  print('echo -n "Combining the SV / CNV sites..."', file = script)
+  print('mkdir -p sv_sites', file = script)
+  print('n=0', file = script)
+  print('while read -r VCF; do', file = script)
+  print('  n=$((n + 1))', file = script)
+  print('  $BCFTOOLS view -G -O z -o sv_sites/$n.vcf.gz "$VCF"', file = script)
+  print('  $BCFTOOLS index -t -f sv_sites/$n.vcf.gz', file = script)
+  print('  echo sv_sites/$n.vcf.gz >> sv_sites_list.txt', file = script)
+  print('done < sv_vcfs.tmp', file = script)
+  print('$BCFTOOLS concat -a -d exact -f sv_sites_list.txt -O z -o $SITES', file = script)
+  print('$BCFTOOLS index -t -f $SITES', file = script)
+  print('rm -rf sv_sites sv_sites_list.txt sv_vcfs.tmp', file = script)
+  print('echo "complete"', file = script)
+  print(file = script)
+  print('echo -n "Creating tsv file for SV / CNV..."', file = script)
+  print('python3 $CALYPSO_PATH/generate_sv_annotation_tsv.py -v $SITES -o $WORKINGPATH/SV_SVAF.tsv -r ', reference, ' -m $MOSAIC_SV_JSON -s $TOOLPATH', sep = '', file = script)
+  print('echo "complete"', file = script)
+  print('echo "SV_SVAF.tsv" > sv_tsv.done', file = script)
+  script.close()
+  os.chmod(script_path, 0o755)
+
+def write_submit_script(args, output_dir, projects):
+  script_path = output_dir + 'submit.sh'
+  script = open(script_path, 'w')
+  print('#!/usr/bin/env bash', file = script)
+  print('# Run the release pipelines. Projects whose pipeline.done exists are skipped, so rerun this after fixing a failure', file = script)
+  print('set -eu', file = script)
+  print('OUTPUT=', output_dir, sep = '', file = script)
+  print('cd $OUTPUT', file = script)
+  print(file = script)
+  if args.queue:
+    print('JOBS=()', file = script)
+    print('for DIR in projects/*/; do', file = script)
+    print('  if [[ ! -f $DIR/pipeline.sh || -f $DIR/pipeline.done ]]; then continue; fi', file = script)
+    print('  JOBS+=($(sbatch --parsable --chdir $OUTPUT$DIR $OUTPUT${DIR}pipeline.sh))', file = script)
+    print('done', file = script)
+    print('echo "Submitted ${#JOBS[@]} project pipelines"', file = script)
+    print('if [[ ! -f release/snv_tsvs.done ]]; then sbatch --chdir $OUTPUT/release release/snv_tsvs.sh; fi', file = script)
+    print('if [[ ${#JOBS[@]} -gt 0 ]]; then', file = script)
+    print('  DEPENDENCY="--dependency=afterany:$(IFS=:; echo "${JOBS[*]}")"', file = script)
+    print('else', file = script)
+    print('  DEPENDENCY=""', file = script)
+    print('fi', file = script)
+    print('sbatch $DEPENDENCY --chdir $OUTPUT/release release/sv_tsv.sh', file = script)
+    print('echo "The SV tsv runs once the project pipelines finish, and fails if any did not"', file = script)
+  else:
+    print('FAILED=0', file = script)
+    print('for DIR in projects/*/; do', file = script)
+    print('  if [[ ! -f $DIR/pipeline.sh || -f $DIR/pipeline.done ]]; then continue; fi', file = script)
+    print('  bash $DIR/pipeline.sh || { echo "FAILED: $DIR"; FAILED=$((FAILED + 1)); }', file = script)
+    print('done', file = script)
+    print('if [[ ! -f release/snv_tsvs.done ]]; then bash release/snv_tsvs.sh; fi', file = script)
+    print('if [[ $FAILED -eq 0 ]]; then bash release/sv_tsv.sh; else echo "$FAILED project pipelines failed: fix them and rerun"; exit 1; fi', file = script)
+  script.close()
+  os.chmod(script_path, 0o755)
+
+def parse_command_line():
+  parser = argparse.ArgumentParser(description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter)
+  parser.add_argument('--api_client', '-a', required = True, metavar = 'string', help = 'The api_client directory')
+  parser.add_argument('--client_config', '-c', required = True, metavar = 'string', help = 'The ini config file for Mosaic')
+  parser.add_argument('--manifest', '-m', required = True, metavar = 'string', help = 'The release manifest json')
+  parser.add_argument('--output_dir', '-od', required = True, metavar = 'string', help = 'The directory for the release scripts and outputs')
+  parser.add_argument('--toml', '-to', required = True, metavar = 'string', help = 'The static toml file with file paths (as for calypso.py), for the MANE transcripts')
+  parser.add_argument('--data_directory', '-d', required = False, metavar = 'string', help = 'The Calypso data directory. Default: ../data from this script')
+  parser.add_argument('--tools_directory', '-s', required = False, metavar = 'string', help = 'The Calypso tools directory. Default: ../tools from this script')
+  parser.add_argument('--resource_json', '-j', required = False, metavar = 'string', help = 'The resources json. Default: resources_<reference>.json in the data directory')
+  parser.add_argument('--mosaic_json', '-mj', required = False, metavar = 'string', help = 'The Mosaic resources json. Default: resources_mosaic_<reference>.json in the data directory')
+  parser.add_argument('--mosaic_sv_json', '-sm', required = False, metavar = 'string', help = 'The Mosaic SV json. Default: the "SV json" of the resources json')
+  parser.add_argument('--queue', '-q', required = False, action = 'store_true', help = 'Write slurm headers and submit with sbatch')
+  parser.add_argument('--projects', '-p', required = False, metavar = 'string', help = 'Only generate the pipelines of these projects (comma separated manifest names)')
+  parser.add_argument('--force', '-f', required = False, action = 'store_true', help = 'Regenerate the pipelines of projects that have finished (pipeline.done)')
+
+  return parser.parse_args()
+
+if __name__ == '__main__':
+  main()
