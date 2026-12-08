@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -1932,12 +1933,14 @@ def queue_header(script, time, cpus, mem = '8G'):
 # from the project, converted into a SNV / Indel vcf and an SV vcf (only if the project has variants of that kind), and
 # annotated with the standard annotation pipelines. No filtering is performed, and tsvs of the annotations are generated
 # and uploaded to Mosaic. The variants themselves are already in the project, so are not uploaded, and no variant filters
-# or exomiser steps are applied. This mode is intended for projects with few variants, so a single script is generated
-# that runs the following steps in order, stopping if any step fails:
-#   1. annotate the SNVs / Indels (if the project has any)
-#   2. annotate the SVs / CNVs (if the project has any)
-#   3. generate the annotation tsvs
-#   4. upload the annotation tsvs to Mosaic
+# or exomiser steps are applied. Two scripts are generated:
+#   01: annotate the variants and generate the tsvs, running the following steps in order and stopping if any step fails.
+#       This script can be submitted to the queue
+#         1. annotate the SNVs / Indels (if the project has any)
+#         2. annotate the SVs / CNVs (if the project has any)
+#         3. generate the annotation tsvs
+#   02: upload the annotation tsvs to Mosaic. Uploads fail when run from the queue, so this script has no queue header and
+#       is run directly once script 01 has completed. It will not run unless script 01 completed successfully
 def project_variants_pipeline(args, root_path, projects, api_store, reference, resource_info):
   project_ids = list(projects.keys())
   project = projects[project_ids[0]]
@@ -1984,17 +1987,18 @@ def project_variants_pipeline(args, root_path, projects, api_store, reference, r
     sv_mosaic_info = read_resources.read_mosaic_json(args.mosaic_sv_json, reference)
     _, sv_public_annotations, _, sv_missing_uids = check_annotations(args, project, sv_mosaic_info)
 
-  # Generate a single script to run all the steps. Each step is only run once the previous steps have completed: the
-  # script exits on the first error (set -eou pipefail), and the output of each annotation step is checked before the
-  # next step starts. The steps are numbered in the order they are run, and only the required steps are included
+  # Generate the script to annotate the variants and generate the tsvs. Each step is only run once the previous steps
+  # have completed: the script exits on the first error (set -eou pipefail), and the output of each annotation step is
+  # checked before the next step starts. The steps are numbered in the order they are run, and only the required steps
+  # are included. The upload script checks for the completion file, which is only written once every step has completed
   steps = []
   if short_vcf:
     steps.append('Annotate the SNVs / Indels')
   if sv_vcf:
     steps.append('Annotate the SVs / CNVs')
   steps.append('Generate the annotation tsvs')
-  steps.append('Upload the annotation tsvs to Mosaic')
-  script_name, script = open_script(working_directory, 1, 'calypso_project_variants_pipeline')
+  completion_file = '$WORKINGPATH/' + script_filename(1, 'calypso_annotate_project_variants').replace('.sh', '.complete')
+  script_name, script = open_script(working_directory, 1, 'calypso_annotate_project_variants')
 
   # svafotate requires 64GB of memory. The queue header includes the bash shebang
   if args.queue:
@@ -2010,9 +2014,13 @@ def project_variants_pipeline(args, root_path, projects, api_store, reference, r
   print('CURRENT_STEP="Setup"', file = script)
   print('trap \'echo; echo "ERROR: The pipeline failed during: $CURRENT_STEP. No further steps were run" >&2\' ERR', file = script)
   print(file = script)
-  print('# Annotate the variants in Mosaic project', 's ' if len(project_ids) > 1 else ' ', ', '.join(project_ids), ' and upload the annotations to Mosaic', sep = '', file = script)
+  print('# Annotate the variants in Mosaic project', 's ' if len(project_ids) > 1 else ' ', ', '.join(project_ids), ' and generate the annotation tsvs', sep = '', file = script)
   print('WORKINGPATH=', working_directory, sep = '', file = script)
   print('cd $WORKINGPATH', file = script)
+  print(file = script)
+  print('# Remove the completion file of any previous run, so the upload script cannot run until this run completes', file = script)
+  print('COMPLETION_FILE=', completion_file, sep = '', file = script)
+  print('rm -f $COMPLETION_FILE', file = script)
 
   # Annotate the SNVs / Indels. The vcf uses the chromosome format of the reference ("chr1" for GRCh38, "1" for GRCh37), so
   # no chromosome renaming is needed. The vcf has no genotypes, so is annotated as sites only
@@ -2039,50 +2047,89 @@ def project_variants_pipeline(args, root_path, projects, api_store, reference, r
   if resource_info['toolsPath']:
     print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = script)
 
+  # The tsv commands are written to a buffer, as the names of the tsvs are only known once the commands are written,
+  # and the tsvs of any previous run must be removed before the commands are run
+  tsv_commands = io.StringIO()
+
   # SNV / Indel annotation tsvs. No filtering is performed, so the tsvs are generated from the annotated vcf. The tsv
   # commands read the vcf from $FILTEREDVCF. No variant quality tsv is generated, as there are no genotypes
   tsv_files = []
+  generated_tsvs = []
   if annotated_vcf:
-    print('# No filtering is performed in this mode, so the tsvs are generated from the annotated vcf', file = script)
-    print('FILTEREDVCF=$WORKINGPATH/', annotated_vcf, sep = '', file = script)
-    print('GENERATE_TSV=', root_path, '/generate_annotation_tsv.py', sep = '', file = script)
-    print('GENERATE_HGVS_TSV=', root_path, '/generate_hgvs_annotation_tsv.py', sep = '', file = script)
-    print('GENERATE_PROTEIN_EFFECTS_TSV=', root_path, '/generate_protein_effects_tsv.py', sep = '', file = script)
-    print('MOSAIC_JSON=', args.mosaic_json, sep = '', file = script)
-    print('INPUT_TOML=', args.toml, sep = '', file = script)
-    tsv_files = write_annotation_tsv_commands(script, mosaic_info, missing_uids, private_resources, reference, resource_info, False)
+    print('# No filtering is performed in this mode, so the tsvs are generated from the annotated vcf', file = tsv_commands)
+    print('FILTEREDVCF=$WORKINGPATH/', annotated_vcf, sep = '', file = tsv_commands)
+    print('GENERATE_TSV=', root_path, '/generate_annotation_tsv.py', sep = '', file = tsv_commands)
+    print('GENERATE_HGVS_TSV=', root_path, '/generate_hgvs_annotation_tsv.py', sep = '', file = tsv_commands)
+    print('GENERATE_PROTEIN_EFFECTS_TSV=', root_path, '/generate_protein_effects_tsv.py', sep = '', file = tsv_commands)
+    print('MOSAIC_JSON=', args.mosaic_json, sep = '', file = tsv_commands)
+    print('INPUT_TOML=', args.toml, sep = '', file = tsv_commands)
+    tsv_files = write_annotation_tsv_commands(tsv_commands, mosaic_info, missing_uids, private_resources, reference, resource_info, False)
+    generated_tsvs += tsv_files
+    if reference == 'GRCh38':
+      generated_tsvs.append('protein_effects.tsv')
 
   # SV / CNV annotation tsv
   sv_tsv = 'SV_SVAF.tsv'
   if annotated_sv_vcf:
-    print(file = script)
-    print('# Resource: SV / CNV', file = script)
-    print('echo "Creating tsv file for SV / CNV..."', file = script)
-    print('GENERATE_SV_TSV=', root_path, '/generate_sv_annotation_tsv.py', sep = '', file = script)
-    print('MOSAIC_SV_JSON=', args.mosaic_sv_json, sep = '', file = script)
-    print('python3 $GENERATE_SV_TSV ', end = '', file = script)
-    print('-v $WORKINGPATH/', annotated_sv_vcf, ' ', sep = '', end = '', file = script)
-    print('-o $WORKINGPATH/', sv_tsv, ' ', sep = '', end = '', file = script)
-    print('-r ', reference, ' ', sep = '', end = '', file = script)
-    print('-m $MOSAIC_SV_JSON', end = '', file = script)
-    print(' -s $TOOLPATH' if resource_info['toolsPath'] else '', file = script)
+    generated_tsvs.append(sv_tsv)
+    print(file = tsv_commands)
+    print('# Resource: SV / CNV', file = tsv_commands)
+    print('echo "Creating tsv file for SV / CNV..."', file = tsv_commands)
+    print('GENERATE_SV_TSV=', root_path, '/generate_sv_annotation_tsv.py', sep = '', file = tsv_commands)
+    print('MOSAIC_SV_JSON=', args.mosaic_sv_json, sep = '', file = tsv_commands)
+    print('python3 $GENERATE_SV_TSV ', end = '', file = tsv_commands)
+    print('-v $WORKINGPATH/', annotated_sv_vcf, ' ', sep = '', end = '', file = tsv_commands)
+    print('-o $WORKINGPATH/', sv_tsv, ' ', sep = '', end = '', file = tsv_commands)
+    print('-r ', reference, ' ', sep = '', end = '', file = tsv_commands)
+    print('-m $MOSAIC_SV_JSON', end = '', file = tsv_commands)
+    print(' -s $TOOLPATH' if resource_info['toolsPath'] else '', file = tsv_commands)
 
-  # Upload the annotation tsvs. The variants are already in the project, so are not uploaded. Only the tsvs that were
-  # generated are uploaded
-  annotation_project_id = get_annotation_project_id(api_store, reference)
-  write_step(script, steps, 'Upload the annotation tsvs to Mosaic')
-  print('API_CLIENT=', args.api_client, sep = '', file = script)
-  print('CONFIG=', args.client_config, sep = '', file = script)
-  write_annotation_upload_commands(script, tsv_files, annotation_project_id, args.project_id)
-  if annotated_sv_vcf:
-    print(file = script)
-    print('# Upload SV / CNV annotations', file = script)
-    print('SV_TSV=$WORKINGPATH/', sv_tsv, sep = '', file = script)
-    write_upload_if_exists(script, '$SV_TSV', annotation_project_id, sv_tsv)
+  # Remove the tsvs of any previous run. The tsv generators do not write a tsv if there are no annotations, so a tsv left
+  # from a previous run would otherwise be uploaded as if this run had generated it
+  if generated_tsvs:
+    print('# Remove the tsvs of any previous run, so only the tsvs generated by this run are uploaded', file = script)
+    print('rm -f', ' '.join('$WORKINGPATH/' + tsv for tsv in generated_tsvs), file = script)
+  script.write(tsv_commands.getvalue())
+
+  # Mark the run as complete, so the upload script can be run
   print(file = script)
-  print('echo "Annotation of the project variants completed successfully"', file = script)
+  print('touch $COMPLETION_FILE', file = script)
+  print('echo "Annotation of the project variants completed successfully. Run ', script_filename(2, 'calypso_upload_annotations'), ' to upload the annotations to Mosaic"', sep = '', file = script)
   script.close()
   os.popen('chmod +x ' + str(script_name)).read()
+
+  # Generate the script to upload the annotation tsvs. Uploads fail when run from the queue, so no queue header is
+  # included and the script is run directly. The variants are already in the project, so are not uploaded. Only the
+  # tsvs that were generated are uploaded
+  annotation_project_id = get_annotation_project_id(api_store, reference)
+  upload_name, upload = open_script(working_directory, 2, 'calypso_upload_annotations')
+  print('#! /bin/bash', file = upload)
+  print(file = upload)
+  print('set -eou pipefail', file = upload)
+  print(file = upload)
+  print('# Upload the annotations for the variants in Mosaic project', 's ' if len(project_ids) > 1 else ' ', ', '.join(project_ids), ' to Mosaic', sep = '', file = upload)
+  print('WORKINGPATH=', working_directory, sep = '', file = upload)
+  print('cd $WORKINGPATH', file = upload)
+  print(file = upload)
+  print('# Only upload the annotations once the annotation script has completed successfully', file = upload)
+  print('COMPLETION_FILE=', completion_file, sep = '', file = upload)
+  print('if [[ ! -f $COMPLETION_FILE ]]; then', file = upload)
+  print('  echo "ERROR: ', script_filename(1, 'calypso_annotate_project_variants'), ' has not completed successfully. Run it (and check its output) before uploading the annotations" >&2', sep = '', file = upload)
+  print('  exit 1', file = upload)
+  print('fi', file = upload)
+  print(file = upload)
+  print('API_CLIENT=', args.api_client, sep = '', file = upload)
+  print('CONFIG=', args.client_config, sep = '', file = upload)
+  write_annotation_upload_commands(upload, tsv_files, annotation_project_id, args.project_id)
+  if annotated_sv_vcf:
+    print(file = upload)
+    print('# Upload SV / CNV annotations', file = upload)
+    print('SV_TSV=$WORKINGPATH/', sv_tsv, sep = '', file = upload)
+    write_upload_if_exists(upload, '$SV_TSV', annotation_project_id, sv_tsv)
+  print(file = upload)
+  print('echo "Upload of the annotations completed successfully"', file = upload)
+  upload.close()
+  os.popen('chmod +x ' + str(upload_name)).read()
 
   # Prepare each project: import the annotations so they are visible in the project, and set the default annotations
   for project_id in project_ids:
@@ -2094,7 +2141,9 @@ def project_variants_pipeline(args, root_path, projects, api_store, reference, r
     if short_vcf:
       set_default_annotations(projects[project_id], mosaic_info, project_annotations, public_annotations)
 
-  print('The script to annotate the project variants and upload the annotations is: ', script_name, sep = '')
+  print('The scripts to annotate the project variants and upload the annotations were written to: ', working_directory, sep = '')
+  print('  1. Annotate the variants and generate the tsvs (can be submitted to the queue): ', script_name, sep = '')
+  print('  2. Once script 1 has completed, upload the annotations to Mosaic (run directly, not from the queue): ', upload_name, sep = '')
 
 # The variant quality annotation is calculated from the genotypes, which the project variants do not have. Remove it from
 # the Mosaic resources, so it is not checked, imported, set as a default annotation, or generated
