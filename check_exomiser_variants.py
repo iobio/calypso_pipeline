@@ -71,7 +71,9 @@ def exomiser_variants(tsv):
       yield variant_key(fields[columns['CONTIG']], fields[columns['START']], fields[columns['REF']], fields[columns['ALT']])
 
 def variant_key(chrom, pos, ref, alt):
+  # As Mosaic stores them: no "chr" prefix, and the mitochondrial chromosome is M (Exomiser writes MT)
   chrom = chrom[3:] if chrom.startswith('chr') else chrom
+  chrom = 'M' if chrom == 'MT' else chrom
   if alt.startswith('<'):
     return (chrom, int(pos), 'SV', alt.strip('<>').split(':')[0])
   if '[' in alt or ']' in alt:

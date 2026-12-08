@@ -88,9 +88,11 @@ def parse_command_line():
 # Get the Mosaic variant identifier (CHROM, START, END, REF, ALT) for an exomiser variant
 def get_variant(fields, columns):
 
-  # Mosaic does not use the "chr" prefix and the end position is exclusive
+  # Mosaic does not use the "chr" prefix, calls the mitochondrial chromosome M (Exomiser calls it MT), and the end
+  # position is exclusive
   chrom = fields[columns['CONTIG']]
   chrom = chrom[3:] if chrom.startswith('chr') else chrom
+  chrom = 'M' if chrom == 'MT' else chrom
   start = fields[columns['START']]
   end = str(int(fields[columns['END']]) + 1)
   ref = fields[columns['REF']]
