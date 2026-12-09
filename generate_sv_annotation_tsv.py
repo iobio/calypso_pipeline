@@ -6,11 +6,11 @@ import sys
 
 import read_resource_jsons as read_resources
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mosaic_variant_keys as keys
+
 # The SV type is written to the ALT column. It is not output as an annotation
 SVTYPE = 'SVTYPE'
-
-# CNV records have an SVTYPE of CNV, so the SV type is taken from the ALT allele instead
-CNV_ALTS = {'<DEL>': 'DEL', '<DUP>': 'DUP'}
 
 # Mosaic cannot store numeric values outside of these bounds
 MIN_VALUE = 1e-37
@@ -50,8 +50,8 @@ def main():
     print('No annotations (other than ' + SVTYPE + ', which is not output) are defined in ' + str(args.mosaic_json) + '. No tsv will be generated')
     return
 
-  # Parse the vcf files and build the records for the tsv. Records with the same coordinates and SV type are only
-  # output once, including across the SV and CNV vcfs
+  # Parse the vcf files and build the records for the tsv: {Mosaic key: (ref, values)}. A key is only output
+  # once, including across the SV and CNV vcfs
   records = {}
   for vcf in [args.sv_vcf, args.cnv_vcf]:
     if vcf:
@@ -64,9 +64,8 @@ def main():
   with open(args.output_tsv, 'w') as output_file:
     print('CHROM\tSTART\tEND\tREF\tALT\t', '\t'.join(str(x['uid']) for x in annotations.values()), sep = '', file = output_file)
 
-    # The SV type is the last field of the identifier (the ALT column)
-    for identifier, values in records.items():
-      print('\t'.join(identifier + values), file = output_file)
+    for (chrom, start, end, alt), (ref, values) in records.items():
+      print('\t'.join((chrom, start, end, ref, alt) + values), file = output_file)
   print('Wrote ', len(records), ' records to ', args.output_tsv, sep = '')
 
 # Input options
@@ -101,13 +100,14 @@ def process_vcf(bcftools, vcf, annotations, records):
     return
 
   # Stream the records rather than reading the whole output into memory
-  query_format = '%CHROM\\t%POS\\t%END\\t%REF\\t%ALT\\t%INFO/' + SVTYPE + ''.join('\\t%INFO/' + x for x in present) + '\\n'
+  svlen = '%INFO/SVLEN' if 'SVLEN' in info_fields else '.'
+  query_format = '%CHROM\\t%POS\\t%END\\t%REF\\t%ALT\\t%INFO/' + SVTYPE + '\\t' + svlen + ''.join('\\t%INFO/' + x for x in present) + '\\n'
   process = subprocess.Popen([bcftools, 'query', '-f', query_format, vcf], stdout = subprocess.PIPE, universal_newlines = True)
   duplicates = 0
   for record in process.stdout:
     fields = record.rstrip('\n').split('\t')
-    chrom, start, end, ref, alt, svtype = fields[0:6]
-    queried = dict(zip(present, fields[6:]))
+    chrom, start, end, ref, alt, svtype, length = fields[0:7]
+    queried = dict(zip(present, fields[7:]))
 
     # Check the values for each annotation and determine if the record has any annotations. Records with no annotations
     # (all values are missing, zero or empty) are skipped
@@ -121,20 +121,16 @@ def process_vcf(bcftools, vcf, annotations, records):
     if not has_annotation:
       continue
 
-    # Replace the CNV SV type with DEL or DUP based on the ALT allele. If the ALT is anything else (e.g. multiple
-    # alleles), the CNV SV type is kept
-    if svtype == 'CNV':
-      svtype = CNV_ALTS.get(alt, svtype)
-
-    # Mosaic does not use the "chr" prefix, names the mitochondrial chromosome MT, and the end position is exclusive
-    chrom = chrom[3:] if chrom.startswith('chr') else chrom
-    if chrom == 'M':
-      chrom = 'MT'
-    identifier = (chrom, start, str(int(end) + 1), ref, svtype)
-    if identifier in records:
+    # The key Mosaic stores the SV under (mosaic_variant_keys.py): no "chr" prefix, M for the mitochondrial
+    # chromosome, the exclusive end (from SVLEN for a span SV whose END is its POS), and the SVTYPE as the alt,
+    # or a CNV's direction (CNV:DEL, CNV:DUP) from its ALT. A record with several ALTs is keyed on its first
+    key_chrom, key_start, key_end, key_alt = keys.sv_key(chrom, start, end, ref, alt.split(',')[0], svtype, length)
+    # Mosaic matches on the key without the ref, and rejects a file with two rows for one key
+    key = (key_chrom, str(key_start), str(key_end), key_alt)
+    if key in records:
       duplicates += 1
     else:
-      records[identifier] = tuple(values)
+      records[key] = (ref, tuple(values))
 
   process.stdout.close()
   if process.wait() != 0:

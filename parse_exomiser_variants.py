@@ -2,6 +2,10 @@ from os.path import exists
 
 import argparse
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mosaic_variant_keys as keys
 
 # Parse an Exomiser variants.tsv file into a tsv that can be uploaded to Mosaic. The Exomiser annotations are
 # semi-public annotations that already exist in Mosaic: their values are specific to the project they are
@@ -24,9 +28,14 @@ def main():
   if not exists(args.input):
     fail('The file ' + str(args.input) + ' was not found')
 
+  # The SV vcf to be uploaded, so that each SV Exomiser reports is keyed as Mosaic stores it (its SVTYPE, or a
+  # CNV's direction, from the record)
+  sv_lookup = keys.sv_keys(args.bcftools, args.sv_vcf)[1] if args.sv_vcf else None
+
   # Read the exomiser variants. A variant can appear multiple times (e.g. under different modes of inheritance).
-  # Mosaic allows a single value per variant, so keep the values from the best (lowest) rank, but list all of
-  # the modes of inheritance
+  # Mosaic allows a single value per variant (keyed on chromosome, start, end and alt: a second row with the
+  # same key is an error), so keep the values from the best (lowest) rank, but list all of the modes of
+  # inheritance
   variants = {}
   columns = False
   with open(args.input, 'r') as variants_file:
@@ -44,28 +53,29 @@ def main():
       if not columns:
         fail('The exomiser file (' + str(args.input) + ') does not have a header line')
 
-      variant = get_variant(fields, columns)
+      variant = get_variant(fields, columns, sv_lookup)
       values = [fields[columns[column]] for column in exomiser_fields.values()]
       moi = fields[columns['MOI']]
       rank = float(fields[columns['RANK']])
-      if variant not in variants:
-        variants[variant] = {'rank': rank, 'values': values, 'moi': [moi]}
+      key = (variant[0], variant[1], variant[2], variant[4])
+      if key not in variants:
+        variants[key] = {'variant': variant, 'rank': rank, 'values': values, 'moi': [moi]}
       else:
-        if rank < variants[variant]['rank']:
-          variants[variant]['rank'] = rank
-          variants[variant]['values'] = values
-        if moi not in variants[variant]['moi']:
-          variants[variant]['moi'].append(moi)
+        if rank < variants[key]['rank']:
+          variants[key]['rank'] = rank
+          variants[key]['values'] = values
+        if moi not in variants[key]['moi']:
+          variants[key]['moi'].append(moi)
 
   # Write the variants to the output tsv. The header uses the uid for this exomiser run and the version
   moi_index = list(exomiser_fields.keys()).index('moi') if 'moi' in exomiser_fields else False
   with open(args.output, 'w') as output_file:
     print('CHROM', 'START', 'END', 'REF', 'ALT', '\t'.join(str(uid) + str(args.uid_suffix) + '@' + str(args.version) for uid in exomiser_fields), sep = '\t', file = output_file)
-    for variant in variants:
-      values = variants[variant]['values']
+    for record in variants.values():
+      values = record['values']
       if moi_index is not False:
-        values[moi_index] = ','.join(variants[variant]['moi'])
-      print('\t'.join(variant), '\t'.join(values), sep = '\t', file = output_file)
+        values[moi_index] = ','.join(record['moi'])
+      print('\t'.join(record['variant']), '\t'.join(values), sep = '\t', file = output_file)
 
   # Remove the tsv if there were no variants
   remove_if_empty(args.output)
@@ -82,35 +92,35 @@ def parse_command_line():
   # Optional arguments
   parser.add_argument('--skip_fields', '-k', required = False, metavar = 'string', help = 'A comma separated list of annotations (uids without the suffix) to exclude from the tsv')
   parser.add_argument('--version', '-v', required = False, metavar = 'string', default = 'v15.1.0_data-2602_v1', help = 'The Mosaic annotation version to upload to')
+  parser.add_argument('--sv_vcf', '-sv', required = False, metavar = 'string', help = 'The SV / CNV vcf that will be uploaded (sv-no-validation), to key each SV as Mosaic stores it. Without it, an SV is keyed by its ALT (a CNV\'s direction is lost)')
+  parser.add_argument('--bcftools', '-b', required = False, default = 'bcftools', metavar = 'string', help = 'The bcftools executable. Default: bcftools')
 
   return parser.parse_args()
 
-# Get the Mosaic variant identifier (CHROM, START, END, REF, ALT) for an exomiser variant
-def get_variant(fields, columns):
-
-  # Mosaic does not use the "chr" prefix, calls the mitochondrial chromosome M (Exomiser calls it MT), and the end
-  # position is exclusive
-  chrom = fields[columns['CONTIG']]
-  chrom = chrom[3:] if chrom.startswith('chr') else chrom
-  chrom = 'M' if chrom == 'MT' else chrom
+# Get the Mosaic variant identifier (CHROM, START, END, REF, ALT) for an exomiser variant: the key Mosaic
+# stores it under (see mosaic_variant_keys.py), with the ref
+def get_variant(fields, columns, sv_lookup = None):
+  chrom = keys.chromosome(fields[columns['CONTIG']])
   start = fields[columns['START']]
-  end = str(int(fields[columns['END']]) + 1)
+  end = fields[columns['END']]
   ref = fields[columns['REF']]
   alt = fields[columns['ALT']]
 
-  # Structural variants are identified in Mosaic by the SV type in the ALT column, e.g. <DEL> or <DUP:TANDEM> are
-  # DEL and DUP, and breakends are BND
-  if alt.startswith('<'):
-    alt = alt.strip('<>').split(':')[0]
-  elif '[' in alt or ']' in alt:
-    alt = 'BND'
+  # Structural variants: from the uploaded SV vcf's record if given. Otherwise by the SV type in the ALT, e.g.
+  # <DEL> or <DUP:TANDEM> are DEL and DUP, and breakends are BND
+  if alt.startswith('<') or '[' in alt or ']' in alt:
+    key = keys.exomiser_sv_key(sv_lookup, chrom, start, end, alt) if sv_lookup is not None else None
+    if key:
+      return (key[0], str(key[1]), str(key[2]), ref, key[3])
+    alt = alt.strip('<>').split(':')[0] if alt.startswith('<') else 'BND'
 
   # For small variants, if the ref or alt allele are 'N', change them to '*'
   else:
     ref = '*' if ref == 'N' else ref
     alt = '*' if alt == 'N' else alt
 
-  return (chrom, start, end, ref, alt)
+  # The end position is exclusive
+  return (chrom, start, str(int(end) + 1), ref, alt)
 
 # Delete a tsv that has no records (only a header line), so that empty tsvs are never uploaded to Mosaic
 def remove_if_empty(tsv):
