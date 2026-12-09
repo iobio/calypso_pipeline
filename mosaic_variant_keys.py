@@ -30,7 +30,7 @@ def cnv_alt(alt):
 
   return 'CNV'
 
-# An allele with no sequence: only Ns (e.g. DRAGEN writes a large deletion as REF NNN...N, ALT N)
+# An allele with no sequence: only Ns (e.g. DRAGEN writes a large deletion starting in a reference gap with ALT N)
 def unknown_sequence(allele):
   return bool(allele) and set(allele.upper()) == {'N'}
 

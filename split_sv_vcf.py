@@ -2,8 +2,8 @@
 Split a filtered SV / CNV vcf for upload to Mosaic:
 
   --symbolic   the records with a symbolic (<DEL>, <DUP:TANDEM>, ...), breakend or missing ALT, and those whose
-               alleles are only Ns and that have an SVTYPE (DRAGEN writes some large deletions as REF NNN...N,
-               ALT N: there's no sequence to normalise), for the SV upload (sv-no-validation), as they are
+               ALT alleles are only Ns and that have an SVTYPE (DRAGEN writes a large deletion starting in a
+               reference gap as REF NNN...N[ACGT...], ALT N: there's no ALT sequence to normalise), for the SV upload (sv-no-validation), as they are
   --sequence   the records written with sequence alleles, for the short variant upload (no-validation, which
                normalises them), without their END, SVTYPE and SVLEN INFO fields, so Mosaic stores them as the
                short variants Exomiser reports them as (its end then comes from the REF), and optionally with
@@ -64,7 +64,7 @@ def main():
         renamer.stdin.write(line)
       continue
     fields = line.rstrip('\n').split('\t')
-    if is_symbolic(fields[4]) or (no_sequence(fields[3], fields[4]) and has_svtype(fields[7])):
+    if is_symbolic(fields[4]) or (no_sequence(fields[4]) and has_svtype(fields[7])):
       symbolic.stdin.write(line)
       counts['symbolic'] += 1
     else:
@@ -91,9 +91,9 @@ def main():
 def is_symbolic(alts):
   return any(alt.startswith('<') or '[' in alt or ']' in alt or alt in ('.', '*') for alt in alts.split(','))
 
-# Every allele of a record is only Ns
-def no_sequence(ref, alts):
-  return all(keys.unknown_sequence(allele) for allele in [ref] + alts.split(','))
+# Every ALT allele of a record is only Ns (its REF may be partly reference sequence)
+def no_sequence(alts):
+  return all(keys.unknown_sequence(alt) for alt in alts.split(','))
 
 def has_svtype(info):
   return any(field.startswith('SVTYPE=') for field in info.split(';'))
