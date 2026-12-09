@@ -36,7 +36,7 @@ def main():
   # Mosaic allows a single value per variant (keyed on chromosome, start, end and alt: a second row with the
   # same key is an error), so keep the values from the best (lowest) rank, but list all of the modes of
   # inheritance
-  variants = {}
+  rows = []
   columns = False
   with open(args.input, 'r') as variants_file:
     for line in variants_file:
@@ -53,19 +53,29 @@ def main():
       if not columns:
         fail('The exomiser file (' + str(args.input) + ') does not have a header line')
 
-      variant = get_variant(fields, columns, sv_lookup)
-      values = [fields[columns[column]] for column in exomiser_fields.values()]
-      moi = fields[columns['MOI']]
-      rank = float(fields[columns['RANK']])
-      key = (variant[0], variant[1], variant[2], variant[4])
-      if key not in variants:
-        variants[key] = {'variant': variant, 'rank': rank, 'values': values, 'moi': [moi]}
-      else:
-        if rank < variants[key]['rank']:
-          variants[key]['rank'] = rank
-          variants[key]['values'] = values
-        if moi not in variants[key]['moi']:
-          variants[key]['moi'].append(moi)
+      rows.append((get_variant(fields, columns, sv_lookup), [fields[columns[column]] for column in exomiser_fields.values()],
+                   fields[columns['MOI']], float(fields[columns['RANK']])))
+
+  # Short variants as Mosaic stores them: an indel in a repeat is left-aligned on upload, and Exomiser may report
+  # it elsewhere in the repeat
+  if args.reference:
+    short = [index for index, row in enumerate(rows) if not row[0][5]]
+    normalised = keys.normalise_short(args.bcftools, args.reference, [(rows[index][0][0], rows[index][0][1], rows[index][0][3], rows[index][0][4]) for index in short])
+    for index, (chrom, pos, end, ref, alt) in zip(short, normalised):
+      rows[index] = ((chrom, str(pos), str(end), ref, alt, False),) + rows[index][1:]
+
+  variants = {}
+  for variant, values, moi, rank in rows:
+    variant = variant[:5]
+    key = (variant[0], variant[1], variant[2], variant[4])
+    if key not in variants:
+      variants[key] = {'variant': variant, 'rank': rank, 'values': values, 'moi': [moi]}
+    else:
+      if rank < variants[key]['rank']:
+        variants[key]['rank'] = rank
+        variants[key]['values'] = values
+      if moi not in variants[key]['moi']:
+        variants[key]['moi'].append(moi)
 
   # Write the variants to the output tsv. The header uses the uid for this exomiser run and the version
   moi_index = list(exomiser_fields.keys()).index('moi') if 'moi' in exomiser_fields else False
@@ -93,12 +103,14 @@ def parse_command_line():
   parser.add_argument('--skip_fields', '-k', required = False, metavar = 'string', help = 'A comma separated list of annotations (uids without the suffix) to exclude from the tsv')
   parser.add_argument('--version', '-v', required = False, metavar = 'string', default = 'v15.1.0_data-2602_v1', help = 'The Mosaic annotation version to upload to')
   parser.add_argument('--sv_vcf', '-sv', required = False, metavar = 'string', help = 'The SV / CNV vcf that will be uploaded (sv-no-validation), to key each SV as Mosaic stores it. Without it, an SV is keyed by its ALT (a CNV\'s direction is lost)')
+  parser.add_argument('--reference', '-r', required = False, metavar = 'string', help = 'The reference fasta (indexed). Short variants are normalised against it (left-aligned) as Mosaic stores them')
   parser.add_argument('--bcftools', '-b', required = False, default = 'bcftools', metavar = 'string', help = 'The bcftools executable. Default: bcftools')
 
   return parser.parse_args()
 
 # Get the Mosaic variant identifier (CHROM, START, END, REF, ALT) for an exomiser variant: the key Mosaic
-# stores it under (see mosaic_variant_keys.py), with the ref
+# stores it under (see mosaic_variant_keys.py), with the ref, and whether it is an SV. A short variant's key
+# is as Exomiser reports it here: main() normalises it when given the reference
 def get_variant(fields, columns, sv_lookup = None):
   chrom = keys.chromosome(fields[columns['CONTIG']])
   start = fields[columns['START']]
@@ -111,8 +123,9 @@ def get_variant(fields, columns, sv_lookup = None):
   if alt.startswith('<') or '[' in alt or ']' in alt:
     key = keys.exomiser_sv_key(sv_lookup, chrom, start, end, alt) if sv_lookup is not None else None
     if key:
-      return (key[0], str(key[1]), str(key[2]), ref, key[3])
+      return (key[0], str(key[1]), str(key[2]), ref, key[3], True)
     alt = alt.strip('<>').split(':')[0] if alt.startswith('<') else 'BND'
+    return (chrom, start, str(int(end) + 1), ref, alt, True)
 
   # For small variants, if the ref or alt allele are 'N', change them to '*'
   else:
@@ -120,7 +133,7 @@ def get_variant(fields, columns, sv_lookup = None):
     alt = '*' if alt == 'N' else alt
 
   # The end position is exclusive
-  return (chrom, start, str(int(end) + 1), ref, alt)
+  return (chrom, start, str(int(end) + 1), ref, alt, False)
 
 # Delete a tsv that has no records (only a header line), so that empty tsvs are never uploaded to Mosaic
 def remove_if_empty(tsv):

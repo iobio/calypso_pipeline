@@ -374,19 +374,19 @@ def write_project_pipeline(args, project, project_dir, reference, resource_info,
 
   # 5. The Exomiser results as tsvs of their Mosaic annotations
   print('# 5. Parse the Exomiser results', file = script)
+  print('REF=$DATAPATH/', resource_info['resources']['fasta']['file'], sep = '', file = script)
   exomiser_tsvs = []
   for run in runs:
     if not run['upload']:
       print('echo "Not parsing exomiser (', run['description'], '): none of its annotations are in Mosaic"', sep = '', file = script)
       continue
     print('python3 $CALYPSO_PATH/parse_exomiser_variants.py -i $WORKINGPATH/exomiser_results', run['suffix'], '/', proband, '.variants.tsv -o $WORKINGPATH/exomiser', run['suffix'], '.tsv -s ', run['suffix'],
-          (' -k ' + ','.join(run['skip_fields']) if run['skip_fields'] else ''), ' -v ', cal.exomiser_annotation_version, (' -sv $SV_UPLOAD_VCF -b $BCFTOOLS' if run['merged'] else ''), sep = '', file = script)
+          (' -k ' + ','.join(run['skip_fields']) if run['skip_fields'] else ''), ' -v ', cal.exomiser_annotation_version, ' -r $REF -b $BCFTOOLS', (' -sv $SV_UPLOAD_VCF' if run['merged'] else ''), sep = '', file = script)
     exomiser_tsvs.append('exomiser' + run['suffix'] + '.tsv')
   print(file = script)
 
   # 6. Every variant Exomiser reports must be in the vcfs that will be uploaded
   print('# 6. Check that every row of the Exomiser tsvs matches a variant Mosaic will store for the vcfs to upload', file = script)
-  print('REF=$DATAPATH/', resource_info['resources']['fasta']['file'], sep = '', file = script)
   check = 'python3 $CALYPSO_PATH/check_exomiser_variants.py -b $BCFTOOLS -r $REF -v $SNV_VCF' + (' -v $SV_SEQUENCE_VCF -s $SV_UPLOAD_VCF' if has_sv else '')
   for tsv in exomiser_tsvs:
     check += ' -t $WORKINGPATH/' + tsv

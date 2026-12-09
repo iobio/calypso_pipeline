@@ -13,7 +13,9 @@ variant isn't stored, so a tsv is only as good as its keys.
                which is CNV:DEL for a <DEL...> ALT, CNV:DUP for a <DUP...> ALT, else CNV
 """
 
+import os
 import subprocess
+import tempfile
 
 def chromosome(chrom):
   chrom = chrom[3:] if chrom.startswith('chr') else chrom
@@ -93,3 +95,55 @@ def exomiser_sv_key(lookup, chrom, start, end, alt):
       return key
 
   return candidates[0][1] if candidates else None
+
+# The reference's name for a Mosaic chromosome (with or without chr; the mitochondrial chromosome as the
+# reference has it)
+def reference_chromosome(chrom, contigs):
+  for name in ([chrom, 'chr' + chrom] + (['MT', 'chrM', 'chrMT'] if chrom == 'M' else [])):
+    if name in contigs:
+      return name
+
+  return None
+
+# The Mosaic keys of short variants (Mosaic chromosome, pos, ref, alt, e.g. as Exomiser reports them), as the
+# normalising upload types store them: bcftools norm -m - -w 10000 -f <reference> left-aligns an indel in a
+# repeat, so a variant reported at another position in the repeat moves to where Mosaic has it. Returns
+# (chromosome, pos, end (exclusive), ref, alt) for each, in order; a variant on a contig the reference lacks,
+# or with a '*' allele, is returned unchanged
+def normalise_short(bcftools, reference, variants):
+  with open(reference + '.fai') as fai:
+    contigs = [line.split('\t')[0] for line in fai]
+  order = {contig: index for index, contig in enumerate(contigs)}
+  result = [(chrom, int(pos), int(pos) + len(ref), ref, alt) for chrom, pos, ref, alt in variants]
+  records = []
+  for index, (chrom, pos, ref, alt) in enumerate(variants):
+    name = reference_chromosome(chrom, order)
+    if name and '*' not in (ref, alt) and ref and alt:
+      records.append((order[name], int(pos), name, index, ref, alt))
+  if not records:
+    return result
+  records.sort()
+  handle, path = tempfile.mkstemp(suffix = '.vcf')
+  try:
+    with os.fdopen(handle, 'w') as vcf:
+      print('##fileformat=VCFv4.2', file = vcf)
+      for contig in contigs:
+        print('##contig=<ID=', contig, '>', sep = '', file = vcf)
+      print('#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO', file = vcf)
+      for _, pos, name, index, ref, alt in records:
+        print(name, pos, index, ref, alt, '.', '.', '.', sep = '\t', file = vcf)
+    # -c w: a ref that doesn't match the reference is left as it is (and the Exomiser check will report it)
+    output = subprocess.run([bcftools, 'norm', '-m', '-', '-w', '10000', '-c', 'w', '-f', reference, '-O', 'v', path],
+                            stdout = subprocess.PIPE, stderr = subprocess.PIPE, universal_newlines = True)
+    if output.returncode != 0:
+      raise RuntimeError('bcftools norm failed: ' + output.stderr)
+    for line in output.stdout.splitlines():
+      if line.startswith('#'):
+        continue
+      fields = line.split('\t')
+      pos, ref, alt = int(fields[1]), fields[3], fields[4]
+      result[int(fields[2])] = (chromosome(fields[0]), pos, pos + len(ref), ref, alt)
+  finally:
+    os.remove(path)
+
+  return result
