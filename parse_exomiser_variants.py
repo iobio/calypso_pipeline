@@ -127,10 +127,15 @@ def get_variant(fields, columns, sv_lookup = None):
     alt = alt.strip('<>').split(':')[0] if alt.startswith('<') else 'BND'
     return (chrom, start, str(int(end) + 1), ref, alt, True)
 
+  # A record with no sequence (its alleles only Ns) that the split put in the SV upload, as an SV
+  if sv_lookup is not None and keys.unknown_sequence(ref) and keys.unknown_sequence(alt):
+    key = keys.exomiser_sv_key(sv_lookup, chrom, start, end, alt)
+    if key:
+      return (key[0], str(key[1]), str(key[2]), ref, key[3], True)
+
   # For small variants, if the ref or alt allele are 'N', change them to '*'
-  else:
-    ref = '*' if ref == 'N' else ref
-    alt = '*' if alt == 'N' else alt
+  ref = '*' if ref == 'N' else ref
+  alt = '*' if alt == 'N' else alt
 
   # The end position is exclusive
   return (chrom, start, str(int(end) + 1), ref, alt, False)
