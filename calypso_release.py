@@ -262,6 +262,7 @@ def write_project_pipeline(args, project, project_dir, reference, resource_info,
   print('TOOLPATH=', resource_info['toolsPath'], sep = '', file = script)
   print('BCFTOOLS=$TOOLPATH/bcftools/bcftools', file = script)
   print('DATAPATH=', resource_info['path'], sep = '', file = script)
+  print('REF=$DATAPATH/', resource_info['resources']['fasta']['file'], sep = '', file = script)
   print('WORKINGPATH=', project_dir, sep = '', file = script)
   print('CALYPSO_PATH=', root_path, sep = '', file = script)
   print('cd $WORKINGPATH', file = script)
@@ -318,9 +319,7 @@ def write_project_pipeline(args, project, project_dir, reference, resource_info,
     print('# 2b. Split the filtered SV / CNV vcf: symbolic and breakend records for the SV upload, sequence alleles for the short variant upload', file = script)
     print('SV_UPLOAD_VCF=$WORKINGPATH/', proband, '_sv_upload.vcf.gz', sep = '', file = script)
     print('SV_SEQUENCE_VCF=$WORKINGPATH/', proband, '_sv_sequence.vcf.gz', sep = '', file = script)
-    print('RENAME=""', file = script)
-    print('if $BCFTOOLS view -h $SNV_VCF | grep "^##contig=<ID=chr" > /dev/null; then RENAME="-n $DATAPATH/nochr_chr_map.txt"; fi', file = script)
-    print('python3 $CALYPSO_PATH/split_sv_vcf.py -b $BCFTOOLS -i $SV_FILTERED_VCF -y $SV_UPLOAD_VCF -q $SV_SEQUENCE_VCF $RENAME', file = script)
+    print('python3 $CALYPSO_PATH/split_sv_vcf.py -b $BCFTOOLS -i $SV_FILTERED_VCF -y $SV_UPLOAD_VCF -q $SV_SEQUENCE_VCF -r $REF', file = script)
     print(file = script)
 
     # 3. The SNV vcf merged with the filtered SV / CNV vcf, for Exomiser. The SV pipeline removes the chr prefix, so
@@ -374,7 +373,6 @@ def write_project_pipeline(args, project, project_dir, reference, resource_info,
 
   # 5. The Exomiser results as tsvs of their Mosaic annotations
   print('# 5. Parse the Exomiser results', file = script)
-  print('REF=$DATAPATH/', resource_info['resources']['fasta']['file'], sep = '', file = script)
   exomiser_tsvs = []
   for run in runs:
     if not run['upload']:
