@@ -413,7 +413,17 @@ def write_project_pipeline(args, project, project_dir, reference, resource_info,
 def write_snv_tsvs_script(args, output_dir, projects, reference, resource_info, mosaic_info, private_resources, missing_uids, generation):
   release_dir = output_dir + 'release/'
   vcfs = sorted({project['snv_vcf'] for project in projects if project.get('snv_vcf')})
-  with open(release_dir + 'snv_vcfs.txt', 'w') as vcf_list:
+
+  # A changed vcf list (projects added to the release) makes the existing tsvs stale: remove
+  # snv_tsvs.done so submit.sh runs snv_tsvs.sh again
+  vcf_list_path = release_dir + 'snv_vcfs.txt'
+  if os.path.exists(vcf_list_path) and os.path.exists(release_dir + 'snv_tsvs.done'):
+    with open(vcf_list_path) as vcf_list:
+      previous = [line.strip() for line in vcf_list if line.strip()]
+    if previous != vcfs:
+      os.remove(release_dir + 'snv_tsvs.done')
+      print('The release SNV vcfs changed (', len(previous), ' -> ', len(vcfs), '), so release/snv_tsvs.sh will run again', sep = '')
+  with open(vcf_list_path, 'w') as vcf_list:
     vcf_list.write(''.join(vcf + '\n' for vcf in vcfs))
 
   # The INFO fields the vcfs carry (from the first readable vcf; the vcfs of a release are annotated alike)
