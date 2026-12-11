@@ -5,6 +5,7 @@ from pprint import pprint
 
 import argparse
 import os
+import subprocess
 import sys
 
 import read_resource_jsons as read_resources
@@ -67,14 +68,15 @@ def main():
     mane = open(mane_file, 'r')
   except FileNotFoundError:
     fail('Failed to open Mane file from toml file')
-  maneIds = []
-  for record in mane.readlines():
-    maneIds.append(record.rstrip())
+  # (a set: every transcript of every record is looked up)
+  maneIds = set(record.rstrip() for record in mane)
   mane.close()
   
-  # Loop over all records in the vcf file
-  command = bcftools + ' query -f \'%CHROM\\t%POS\\t%END\\t%REF\\t%ALT\\t%INFO/' + '\\t%INFO/'.join([mosaic_info['resources']['HGVS']['info_field']]) + '\\n\' ' + str(args.input_vcf)
-  for record in os.popen(command).readlines():
+  # Loop over all records in the vcf file, one at a time: the release sites vcf with its CSQ strings is far
+  # larger than the job's memory, so it is never read in whole
+  query_format = '%CHROM\t%POS\t%END\t%REF\t%ALT\t%INFO/' + mosaic_info['resources']['HGVS']['info_field'] + '\n'
+  query = subprocess.Popen([bcftools, 'query', '-f', query_format, str(args.input_vcf)], stdout = subprocess.PIPE, universal_newlines = True)
+  for record in query.stdout:
 
     # Split the record on tabs
     fields = record.rstrip().split('\t')
@@ -132,13 +134,11 @@ def main():
     elif len(topChoices) > 1:
       code = ''
       for i in topChoices: code += str(optionalCodes[i][positions[0]][1]) + ','
-      code.rstrip(',')
-      fields = updateFields(fields, code)
+      fields = updateFields(fields, code.rstrip(','))
 
       code = ''
       for i in topChoices: code += str(optionalCodes[i][positions[1]][1]) + ','
-      code.rstrip(',')
-      fields = updateFields(fields, code)
+      fields = updateFields(fields, code.rstrip(','))
 
     # If there are no top choices, look for MANE transcripts, but records that don't have both a c. and a p.
     else:
@@ -187,6 +187,13 @@ def main():
             else: fields.append('')
   
     print('\t'.join(fields), file = outputFile)
+
+  # Fail if bcftools did, rather than leave a partial tsv
+  query.stdout.close()
+  if query.wait() != 0:
+    outputFile.close()
+    os.remove('hgvs.tsv')
+    fail('bcftools query failed (exit code ' + str(query.returncode) + ') on ' + str(args.input_vcf))
 
   # Close the output tsv file
   outputFile.close()
