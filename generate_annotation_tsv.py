@@ -4,6 +4,7 @@ from sys import path
 
 import argparse
 import os
+import subprocess
 import sys
 
 import read_resource_jsons as read_resources
@@ -73,9 +74,10 @@ def parseCommandLine():
 # annotations are checked to ensure they fall within the required bounds
 def process_vcf(bcftools, vcf, annotations, output_file):
 
-  # Loop over all records in the vcf file
-  command = bcftools + ' query -f \'%CHROM\\t%POS\\t%END\\t%REF\\t%ALT\\t%INFO/' + '\\t%INFO/'.join(annotations.keys()) + '\\n\' ' + str(vcf)
-  for record in os.popen(command).readlines():
+  # Loop over all records in the vcf file, one at a time (a release's sites are far larger than memory)
+  query_format = '%CHROM\t%POS\t%END\t%REF\t%ALT\t%INFO/' + '\t%INFO/'.join(annotations.keys()) + '\n'
+  query = subprocess.Popen([bcftools, 'query', '-f', query_format, str(vcf)], stdout = subprocess.PIPE, universal_newlines = True)
+  for record in query.stdout:
 
     # Split the record on tabs
     fields = record.rstrip().split('\t')
@@ -130,6 +132,11 @@ def process_vcf(bcftools, vcf, annotations, output_file):
 
     # Build the output record from the updated fields
     print('\t'.join(fields), file = output_file)
+
+  # Fail if bcftools did, rather than leave a partial tsv
+  query.stdout.close()
+  if query.wait() != 0:
+    fail('bcftools query failed (exit code ' + str(query.returncode) + ') on ' + str(vcf))
 
 # Update the chromosome and position in the tsv file
 def updateCoords(chrom, pos):
