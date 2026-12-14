@@ -51,12 +51,14 @@ def main():
 
   # Loop over the records and write a row for each MANE transcript with a protein position
   rows = 0
-  records = run([bcftools, 'query', '-f', '%CHROM\\t%POS\\t%END\\t%REF\\t%ALT\\t%INFO/' + args.info_field + '\\n', args.input_vcf])
+  # The records are streamed one at a time: a release's sites vcf with its CSQ strings is larger than the job's memory
+  query = subprocess.Popen([bcftools, 'query', '-i', 'INFO/' + args.info_field + '!="."', '-f',
+                            '%CHROM\\t%POS\\t%END\\t%REF\\t%ALT\\t%INFO/' + args.info_field + '\\n', args.input_vcf],
+                           stdout = subprocess.PIPE, universal_newlines = True)
   with open(args.output_tsv, 'w') as output:
     print('\t'.join(HEADER), file = output)
-    for record in records.splitlines():
-      chrom, pos, end, ref, alt, csq = record.split('\t')
-      if csq == '.': continue
+    for record in query.stdout:
+      chrom, pos, end, ref, alt, csq = record.rstrip('\n').split('\t')
       chrom, end = update_coords(chrom, end)
 
       # Each comma separated entry is the variant's consequence on one transcript
@@ -86,6 +88,12 @@ def main():
         ]), file = output)
         rows += 1
 
+  # Fail if bcftools did, rather than leave a partial tsv
+  query.stdout.close()
+  if query.wait() != 0:
+    os.remove(args.output_tsv)
+    fail('bcftools query failed (exit code ' + str(query.returncode) + ') on ' + args.input_vcf)
+
   # Remove the tsv if no variants had MANE protein effects
   if rows == 0:
     os.remove(args.output_tsv)
@@ -102,9 +110,9 @@ def parse_command_line():
   parser.add_argument('--info_field', '-f', required = False, default = 'CSQ', metavar = 'string', help = 'The INFO field holding the VEP annotations (default: CSQ)')
   return parser.parse_args()
 
-# Run a command and return its output, failing if the command fails
+# Run a command and return its output, failing if the command fails (Python 3.6: no capture_output or text)
 def run(command):
-  result = subprocess.run(command, capture_output = True, text = True)
+  result = subprocess.run(command, stdout = subprocess.PIPE, stderr = subprocess.PIPE, universal_newlines = True)
   if result.returncode != 0: fail('Command failed: ' + ' '.join(command) + '\n' + result.stderr)
   return result.stdout
 
