@@ -682,6 +682,54 @@ def write_sv_tsv_script(args, output_dir, projects, reference, resource_info, mo
   script.close()
   os.chmod(script_path, 0o755)
 
+# The queued submit: Slurm caps the jobs a user may have queued (QOSMaxSubmitJobPerUserLimit), far below the projects of a
+# release, so each sbatch that hits the cap waits and retries. A project or release job already queued or running (found
+# by its working directory and script name in squeue when it starts) is not submitted again, so this can be stopped and rerun at any
+# time. The SV tsv job is submitted last, after the project jobs still queued or running; one queued by an earlier run
+# is cancelled and resubmitted so it waits for the new ones
+QUEUE_SUBMIT = r"""WAIT=${WAIT:-120}
+active() { squeue -u "$USER" -h -o '%i|%Z|%j' 2>/dev/null | sed 's:/|:|:'; }
+ACTIVE=$(active)
+queued() { awk -F'|' -v dir="${1%/}" -v name="$2" '$2 == dir && $3 == name {print $1}' <<< "$ACTIVE"; }
+submit() {
+  local out
+  while true; do
+    if out=$(sbatch --parsable "$@" 2>&1); then echo "${out%%;*}"; return 0; fi
+    if [[ $out == *MaxSubmitJob* ]]; then
+      echo "  $(date +%H:%M) at Slurm's limit of queued jobs ($(squeue -u "$USER" -h | wc -l | tr -d " ") queued): retrying in ${WAIT}s" >&2
+      sleep "$WAIT"
+      continue
+    fi
+    echo "$out" >&2
+    return 1
+  done
+}
+
+# The release SNV tsvs first, so they don't wait behind every project
+if [[ ! -f release/snv_tsvs.done && -z $(queued "${OUTPUT}release" snv_tsvs.sh) ]]; then
+  echo "Submitted release/snv_tsvs.sh: $(submit --chdir ${OUTPUT}release -o snv_tsvs.out -e snv_tsvs.err release/snv_tsvs.sh)"
+fi
+
+SUBMITTED=0
+SKIPPED=0
+for DIR in projects/*/; do
+  if [[ ! -f $DIR/pipeline.sh || -f $DIR/pipeline.done ]]; then continue; fi
+  if [[ -n $(queued "$OUTPUT$DIR" pipeline.sh) ]]; then SKIPPED=$((SKIPPED + 1)); continue; fi
+  submit --chdir $OUTPUT$DIR $OUTPUT${DIR}pipeline.sh > /dev/null
+  SUBMITTED=$((SUBMITTED + 1))
+  if (( SUBMITTED % 100 == 0 )); then echo "  $SUBMITTED project pipelines submitted"; fi
+done
+echo "Submitted $SUBMITTED project pipelines ($SKIPPED already queued or running)"
+
+# The SV tsv, after the project jobs still queued or running
+ACTIVE=$(active)
+for JOB in $(queued "${OUTPUT}release" sv_tsv.sh); do scancel "$JOB"; done
+JOBS=$(awk -F'|' -v dir="${OUTPUT}projects/" '$3 == "pipeline.sh" && index($2, dir) == 1 {print $1}' <<< "$ACTIVE" | paste -sd: -)
+DEPENDENCY=${JOBS:+--dependency=afterany:$JOBS}
+echo "Submitted release/sv_tsv.sh: $(submit $DEPENDENCY --chdir ${OUTPUT}release -o sv_tsv.out -e sv_tsv.err release/sv_tsv.sh)"
+echo "The SV tsv runs once the project pipelines finish, and fails if any did not"
+"""
+
 def write_submit_script(args, output_dir, projects):
   script_path = output_dir + 'submit.sh'
   script = open(script_path, 'w')
@@ -692,20 +740,7 @@ def write_submit_script(args, output_dir, projects):
   print('cd $OUTPUT', file = script)
   print(file = script)
   if args.queue:
-    print('JOBS=()', file = script)
-    print('for DIR in projects/*/; do', file = script)
-    print('  if [[ ! -f $DIR/pipeline.sh || -f $DIR/pipeline.done ]]; then continue; fi', file = script)
-    print('  JOBS+=($(sbatch --parsable --chdir $OUTPUT$DIR $OUTPUT${DIR}pipeline.sh))', file = script)
-    print('done', file = script)
-    print('echo "Submitted ${#JOBS[@]} project pipelines"', file = script)
-    print('if [[ ! -f release/snv_tsvs.done ]]; then sbatch --chdir $OUTPUT/release -o snv_tsvs.out -e snv_tsvs.err release/snv_tsvs.sh; fi', file = script)
-    print('if [[ ${#JOBS[@]} -gt 0 ]]; then', file = script)
-    print('  DEPENDENCY="--dependency=afterany:$(IFS=:; echo "${JOBS[*]}")"', file = script)
-    print('else', file = script)
-    print('  DEPENDENCY=""', file = script)
-    print('fi', file = script)
-    print('sbatch $DEPENDENCY --chdir $OUTPUT/release -o sv_tsv.out -e sv_tsv.err release/sv_tsv.sh', file = script)
-    print('echo "The SV tsv runs once the project pipelines finish, and fails if any did not"', file = script)
+    script.write(QUEUE_SUBMIT)
   else:
     print('FAILED=0', file = script)
     print('for DIR in projects/*/; do', file = script)
