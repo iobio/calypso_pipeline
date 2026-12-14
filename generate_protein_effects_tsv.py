@@ -122,7 +122,7 @@ def get_csq_fields(header, info_field):
   for line in header.splitlines():
     if line.startswith('##INFO=<ID=' + info_field + ','):
       match = re.search(r'Format: ([^"]+)"', line)
-      if match: return match.group(1).split('|')
+      if match: return [(field.split() or [''])[0] for field in match.group(1).split('|')]
   return []
 
 # The VEP release that annotated the vcf, from the ##VEP header line, e.g. ##VEP="v113" time=... cache=...

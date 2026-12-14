@@ -238,6 +238,11 @@ def read_vcf_samples(path):
   return []
 
 # The INFO fields of a vcf, and the CSQ format (the field names in its "Format: a|b|c" description)
+# The field names of a CSQ "Format:" description. A note after the last name is dropped, e.g.
+# "SYMBOL|Feature|HGVSc|HGVSp (from consequence_reference.vcf.gz)" ends in HGVSp
+def csq_field_names(format_text, delimiter = '|'):
+  return [(field.split() or [''])[0] for field in format_text.split(delimiter)]
+
 def read_vcf_info(path):
   fields = {}
   with gzip.open(path, 'rt') as vcf:
@@ -614,7 +619,7 @@ def write_release_mosaic_json(args, reference, info_fields, path, generation):
     if not match:
       generation['annotations']['HGVS'] = {'used': [], 'skipped': ['all (the vcf has no ' + info_field + ' with a Format)']}
     else:
-      csq_fields = match.group(1).strip().split(hgvs.get('delimiter', '|'))
+      csq_fields = csq_field_names(match.group(1), hgvs.get('delimiter') or '|')
       positions = {}
       for annotation, details in (hgvs.get('annotations') or {}).items():
         wanted = 'HGVSp' if 'hgvsp' in annotation.lower() or 'hgvsp' in str(details.get('uid', '')).lower() else 'HGVSc'

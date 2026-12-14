@@ -151,7 +151,7 @@ def get_csq_fields(header, info_field, delimiter):
   for line in header.splitlines():
     if line.startswith('##INFO=<ID=' + info_field + ','):
       match = re.search(r'Format: ([^"]+)"', line)
-      if match: return match.group(1).strip().split(delimiter)
+      if match: return [(field.split() or [''])[0] for field in match.group(1).split(delimiter)]
   fail('The vcf header has no ' + info_field + ' INFO field with a Format')
 
 # The MANE transcripts from the file the toml's [[mane]] section points to, with and without their versions
