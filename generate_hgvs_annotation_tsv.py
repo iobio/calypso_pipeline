@@ -14,8 +14,8 @@ import read_resource_jsons as read_resources
 #
 # The MANE transcripts are the ones VEP flags itself (the MANE_SELECT and MANE_PLUS_CLINICAL CSQ fields, from --mane),
 # so they always match the versions in VEP's cache. A vcf annotated without them (GRCh37, or one annotated before
-# --mane was added) falls back to the MANE list in the toml, matched on the transcript and its version, or on the
-# transcript alone if the list is unversioned. A variant on no MANE transcript gets no HGVS codes.
+# --mane was added) falls back to the MANE list in the toml, matched on the transcript the HGVSc names and its version,
+# or on the transcript alone if either is unversioned. A variant on no MANE transcript gets no HGVS codes.
 #
 # A variant on several MANE transcripts (MANE Select and MANE Plus Clinical, or overlapping genes) gets a code for each,
 # comma separated: Mosaic stores each as its own value. The positions of HGVSc, HGVSp and the MANE fields are read from
@@ -75,7 +75,7 @@ def main():
 
   # Loop over the records one at a time: the release sites vcf with its CSQ strings is far larger than the job's memory,
   # so it is never read in whole. bcftools drops the records with no CSQ
-  counts = {'written': 0, 'no_mane': 0, 'too_long': 0}
+  counts = {'written': 0, 'no_mane': 0, 'too_long': 0, 'other_version': 0}
   query_format = '%CHROM\t%POS\t%END\t%REF\t%ALT\t%INFO/' + info_field + '\n'
   query = subprocess.Popen([bcftools, 'query', '-i', 'INFO/' + info_field + '!="."', '-f', query_format, str(args.input_vcf)],
                            stdout = subprocess.PIPE, universal_newlines = True)
@@ -90,8 +90,10 @@ def main():
       if len(values) < width: continue
       if mane_fields:
         if not any(values[i] for i in mane_fields): continue
-      elif not is_mane(values[feature_i], mane_ids):
-        continue
+      else:
+        match = is_mane(transcript_of(values[code_i[0][1]]) or values[feature_i], mane_ids)
+        if match == 'other version': counts['other_version'] += 1
+        if match != 'yes': continue
       on_mane = True
       for kind, i in code_i:
         code = values[i]
@@ -119,7 +121,9 @@ def main():
     fail('bcftools query failed (exit code ' + str(query.returncode) + ') on ' + str(args.input_vcf))
   print(str(counts['written']) + ' variants have HGVS codes on MANE transcripts; ' + str(counts['no_mane']) +
         ' variants with a ' + info_field + ' are on no MANE transcript, so have none' +
-        ('; ' + str(counts['too_long']) + ' codes over 254 characters were replaced' if counts['too_long'] else ''))
+        ('; ' + str(counts['too_long']) + ' codes over 254 characters were replaced' if counts['too_long'] else '') +
+        ('; ' + str(counts['other_version']) + ' transcript calls were on a MANE transcript at another version than the MANE list\'s, so were left out'
+         if counts['other_version'] else ''))
   remove_if_empty('hgvs.tsv')
 
 # Input options
@@ -173,11 +177,19 @@ def read_mane_list(toml):
   if not ids: fail('The MANE file ' + str(mane_file) + ' is empty')
   return {'versioned': ids, 'unversioned': set(i.split('.', 1)[0] for i in ids), 'has_versions': any('.' in i for i in ids)}
 
-# A transcript is MANE if it is in the list at its version, or, when the list is unversioned, by its id alone
+# The transcript an HGVSc names (ENST00000375437.7:c.123A>G), which VEP always writes with its version, unlike Feature
+def transcript_of(hgvsc):
+  return hgvsc.split(':', 1)[0] if ':' in hgvsc else None
+
+# Whether a transcript is MANE: 'yes' if it is in the list at its version, or by its id alone when the transcript or the
+# list has no version; 'other version' if the list has it at another version (its sequence may differ, so its codes
+# could be wrong for the MANE transcript), else 'no'
 def is_mane(transcript, mane_ids):
-  if not transcript: return False
-  if transcript in mane_ids['versioned']: return True
-  return not mane_ids['has_versions'] and transcript.split('.', 1)[0] in mane_ids['unversioned']
+  if not transcript: return 'no'
+  if transcript in mane_ids['versioned']: return 'yes'
+  stable_id = transcript.split('.', 1)[0]
+  if stable_id not in mane_ids['unversioned']: return 'no'
+  return 'yes' if '.' not in transcript or not mane_ids['has_versions'] else 'other version'
 
 # VEP percent-encodes some characters in the INFO field, e.g. "=" in a synonymous HGVSp. A comma stays escaped, as Mosaic
 # splits a value on unescaped commas
