@@ -115,9 +115,11 @@ def main():
 
   generation = {'release': manifest['release'], 'reference': reference, 'projects': {}, 'annotations': {}}
 
-  # With --release_scripts, every project's pipeline is left as it is (and its entry in generation.json kept)
+  # With --release_scripts, every project's pipeline is left as it is (and its entry in generation.json kept). With
+  # --projects, the other projects' entries are kept and only these projects' are replaced
   if args.release_scripts:
     projects = []
+  if args.release_scripts or args.projects:
     if os.path.exists(output_dir + 'generation.json'):
       with open(output_dir + 'generation.json') as generation_file:
         generation['projects'] = json.load(generation_file).get('projects') or {}
