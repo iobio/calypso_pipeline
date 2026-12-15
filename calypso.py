@@ -1824,10 +1824,14 @@ def filter_sv_vcf(sv_output_file, working_directory, resource_info, sv_vcf, cnv_
 
   # svafotate needs one SVLEN per record, and fails if it reads a tuple. Some callers (e.g. DRAGEN) declare SVLEN
   # Number=A (or .), or give several values, so every SV / CNV vcf is normalised: multiallelic records are split,
-  # SVLEN is declared Number=1, and any record still with several SVLEN values keeps the first
+  # SVLEN is declared Number=1, and any record still with several SVLEN values keeps the first. A record whose ALT is
+  # its REF (DRAGEN writes some deletions as CIGAR=1M<n>I<n>D, the deleted bases inserted back) describes no change,
+  # and htsjdk (Exomiser) rejects the whole vcf for it ("Duplicate allele"), so it is dropped
   print('echo -n "Splitting multiallelic SV / CNV records, one SVLEN each..."', file = sv_output_file)
   print('$BCFTOOLS norm -m -any -O v $SV_MERGED_VCF \\', file = sv_output_file)
   print("""  | awk 'BEGIN { FS = OFS = "\\t" }""", file = sv_output_file)
+  print("""         !/^#/ && toupper($4) == toupper($5) { unchanged++; next }""", file = sv_output_file)
+  print("""         END { if (unchanged) printf "(dropped %d record(s) whose ALT is the REF) ", unchanged > "/dev/stderr" }""", file = sv_output_file)
   print("""         /^##INFO=<ID=SVLEN,/ { sub(/Number=[^,]*,/, "Number=1,") }""", file = sv_output_file)
   print("""         !/^#/ { n = split($8, f, ";"); for (i = 1; i <= n; i++) if (f[i] ~ /^SVLEN=/) sub(/,.*/, "", f[i]); s = f[1]; for (i = 2; i <= n; i++) s = s ";" f[i]; $8 = s }""", file = sv_output_file)
   print("""         { print }' \\""", file = sv_output_file)
