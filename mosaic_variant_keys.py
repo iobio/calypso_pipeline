@@ -14,6 +14,7 @@ variant isn't stored, so a tsv is only as good as its keys.
 """
 
 import os
+import re
 import subprocess
 import tempfile
 
@@ -91,19 +92,36 @@ def short_keys(bcftools, vcf, reference):
 def sv_keys(bcftools, vcf):
   keys = {}
   lookup = {}
-  for chrom, pos, end, ref, alts, svtype, svlen in query(bcftools, vcf, '%CHROM\t%POS\t%END\t%REF\t%ALT\t%SVTYPE\t%SVLEN\n'):
+  for chrom, pos, end, ref, alts, svtype, svlen, info in query(bcftools, vcf, '%CHROM\t%POS\t%END\t%REF\t%ALT\t%SVTYPE\t%SVLEN\t%INFO\n'):
     if svtype == '.':
       continue
     for alt in alts.split(','):
       key = sv_key(chrom, pos, end, ref, alt, svtype, svlen)
       keys[key] = (pos, end, alt)
       lookup.setdefault((chromosome(chrom), int(pos), alt), []).append((int(end), key))
-      # By length too, for a sequence allele record the split made symbolic (Exomiser reports its alleles)
-      lengths = str(svlen).split(',')
-      if alt.startswith('<') and lengths and is_int(lengths[0]) and abs(int(lengths[0])) >= sv_min_length:
-        lookup.setdefault(('length', chromosome(chrom), abs(int(lengths[0]))), []).append((int(pos), key))
+      # By length change too, for a sequence allele record the split made symbolic (Exomiser reports its alleles)
+      length = net_length_change(svlen, info)
+      if alt.startswith('<') and length is not None and length >= sv_min_length:
+        entries = lookup.setdefault(('length', chromosome(chrom), length), [])
+        if (int(pos), key) not in entries:
+          entries.append((int(pos), key))
 
   return keys, lookup
+
+# The length change of a record's alleles: from its CIGAR, if it has one (inserted less deleted bases: DRAGEN writes
+# a complex indel, e.g. CIGAR=1M1I109D, with SVLEN only the larger part, -109, where the alleles change the length
+# by 108), else its SVLEN (the first, for several ALTs). None if neither is known
+cigar_operation = re.compile(r'(\d+)([MIDNSHP=X])')
+
+def net_length_change(svlen, info):
+  for field in str(info).split(';'):
+    if field.startswith('CIGAR='):
+      operations = cigar_operation.findall(field[len('CIGAR='):].split(',')[0])
+      if operations:
+        return abs(sum(int(count) for count, operation in operations if operation == 'I') - sum(int(count) for count, operation in operations if operation == 'D'))
+  lengths = str(svlen).split(',')
+
+  return abs(int(lengths[0])) if lengths and is_int(lengths[0]) else None
 
 # The Mosaic key of an SV Exomiser reports (chromosome, start, END, ALT as Exomiser gives them), from the vcf
 # record it came from: the record at that position with that ALT, preferring the one with that END. None if
