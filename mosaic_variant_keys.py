@@ -30,6 +30,18 @@ def cnv_alt(alt):
 
   return 'CNV'
 
+# A record written with sequence alleles whose length changes by this much or more is an SV: the split uploads it as
+# one, symbolic (REF its first base, ALT <SVTYPE>), so its sequence is never stored
+sv_min_length = 50
+
+# The length change of a sequence allele record's ALT (0 for a symbolic or breakend ALT). An allele given as '-' is
+# empty (a trimmed indel, as Exomiser may report one)
+def length_change(ref, alt):
+  if alt.startswith('<') or '[' in alt or ']' in alt or alt in ('.', '*'):
+    return 0
+
+  return abs(len(ref.strip('-')) - len(alt.strip('-')))
+
 # An allele with no sequence: only Ns (e.g. DRAGEN writes a large deletion starting in a reference gap with ALT N)
 def unknown_sequence(allele):
   return bool(allele) and set(allele.upper()) == {'N'}
@@ -86,6 +98,10 @@ def sv_keys(bcftools, vcf):
       key = sv_key(chrom, pos, end, ref, alt, svtype, svlen)
       keys[key] = (pos, end, alt)
       lookup.setdefault((chromosome(chrom), int(pos), alt), []).append((int(end), key))
+      # By length too, for a sequence allele record the split made symbolic (Exomiser reports its alleles)
+      lengths = str(svlen).split(',')
+      if alt.startswith('<') and lengths and is_int(lengths[0]) and abs(int(lengths[0])) >= sv_min_length:
+        lookup.setdefault(('length', chromosome(chrom), abs(int(lengths[0]))), []).append((int(pos), key))
 
   return keys, lookup
 
@@ -99,6 +115,19 @@ def exomiser_sv_key(lookup, chrom, start, end, alt):
       return key
 
   return candidates[0][1] if candidates else None
+
+# The Mosaic key of a sequence allele SV Exomiser reports (its alleles), which the split uploaded as a symbolic SV:
+# the symbolic record with the same length change nearest its position (within sequence_sv_window, as Exomiser may
+# trim the padding base or report it elsewhere in a repeat). None if there is none
+sequence_sv_window = 1000
+
+def exomiser_sequence_sv_key(lookup, chrom, start, ref, alt):
+  length = length_change(ref, alt)
+  if length < sv_min_length:
+    return None
+  candidates = [(abs(pos - int(start)), pos, key) for pos, key in lookup.get(('length', chromosome(chrom), length)) or [] if abs(pos - int(start)) <= sequence_sv_window]
+
+  return min(candidates)[2] if candidates else None
 
 # The reference's name for a Mosaic chromosome (with or without chr; the mitochondrial chromosome as the
 # reference has it)

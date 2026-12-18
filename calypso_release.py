@@ -335,7 +335,9 @@ def write_project_pipeline(args, project, project_dir, reference, resource_info,
     # every record of an SV vcf as an SV keyed on its SVTYPE, so a record written with sequence alleles would lose
     # them, and the Exomiser rows for it (which give the alleles) would match nothing. Those records are
     # uploaded as short variants instead (no-validation normalises them), without their SV INFO fields, and named
-    # like the SNV vcf's chromosomes so they normalise against the same reference
+    # like the SNV vcf's chromosomes so they normalise against the same reference. A sequence record changing the
+    # length by 50 bp or more (keys.sv_min_length) is an SV: it is written symbolic to the SV upload, so its
+    # sequence (up to tens of kb) is never stored, and its Exomiser rows are keyed to it by length and position
     print('# 2b. Split the filtered SV / CNV vcf: symbolic and breakend records for the SV upload, sequence alleles for the short variant upload', file = script)
     print('SV_UPLOAD_VCF=$WORKINGPATH/', proband, '_sv_upload.vcf.gz', sep = '', file = script)
     print('SV_SEQUENCE_VCF=$WORKINGPATH/', proband, '_sv_sequence.vcf.gz', sep = '', file = script)

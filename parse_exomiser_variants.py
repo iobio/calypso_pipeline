@@ -133,6 +133,13 @@ def get_variant(fields, columns, sv_lookup = None):
     if key:
       return (key[0], str(key[1]), str(key[2]), ref, key[3], True)
 
+  # A record with sequence alleles changing the length by keys.sv_min_length or more, which the split put in the SV
+  # upload as a symbolic SV (its sequence is never stored): REF is its first base, as uploaded
+  if sv_lookup is not None:
+    key = keys.exomiser_sequence_sv_key(sv_lookup, chrom, start, ref, alt)
+    if key:
+      return (key[0], str(key[1]), str(key[2]), ref[:1], key[3], True)
+
   # For small variants, if the ref or alt allele are 'N', change them to '*'
   ref = '*' if ref == 'N' else ref
   alt = '*' if alt == 'N' else alt

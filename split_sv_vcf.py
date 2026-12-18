@@ -4,7 +4,13 @@ Split a filtered SV / CNV vcf for upload to Mosaic:
   --symbolic   the records with a symbolic (<DEL>, <DUP:TANDEM>, ...), breakend or missing ALT, and those whose
                ALT alleles are only Ns and that have an SVTYPE (DRAGEN writes a large deletion starting in a
                reference gap as REF NNN...N[ACGT...], ALT N: there's no ALT sequence to normalise), for the SV upload (sv-no-validation), as they are
-  --sequence   the records written with sequence alleles, for the short variant upload (no-validation, which
+               and the records written with sequence alleles whose length changes by keys.sv_min_length (50) or
+               more (DRAGEN writes some large deletions and insertions sequence-resolved, e.g. a 42 kb deletion
+               with its whole REF): these are written symbolic, REF its first base, ALT <SVTYPE> (from SVTYPE, else
+               DEL or INS), END and SVLEN from the alleles if missing, so Mosaic stores them as SVs, by type and
+               size, and never their sequence. A record with several ALTs, any that long, stays a sequence
+               record (reported)
+  --sequence   the other records written with sequence alleles, for the short variant upload (no-validation, which
                normalises them), without their END, SVTYPE and SVLEN INFO fields, so Mosaic stores them as the
                short variants Exomiser reports them as (its end then comes from the REF), and optionally with
                the chromosomes named as the reference names them (--reference), so they normalise against it
@@ -30,6 +36,13 @@ import mosaic_variant_keys as keys
 removed_fields = ('END', 'SVTYPE', 'SVLEN')
 removed_header = re.compile(r'^##INFO=<ID=(' + '|'.join(removed_fields) + '),')
 contig_header = re.compile(r'^##contig=<ID=([^,>]+)')
+symbolic_types = ('DEL', 'INS', 'DUP', 'INV')
+symbolic_headers = {
+  'ALT': ['##ALT=<ID=' + svtype + ',Description="' + description + '">' for svtype, description in (('DEL', 'Deletion'), ('INS', 'Insertion'), ('DUP', 'Duplication'), ('INV', 'Inversion'))],
+  'END': '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the variant">',
+  'SVTYPE': '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">',
+  'SVLEN': '##INFO=<ID=SVLEN,Number=.,Type=Integer,Description="Difference in length between REF and ALT alleles">',
+}
 
 def main():
   args = parse_command_line()
@@ -49,9 +62,22 @@ def main():
   else:
     renamer = subprocess.Popen([args.bcftools, 'view', '-O', 'z', '-o', args.sequence, '-'], stdin = subprocess.PIPE, universal_newlines = True)
 
-  counts = {'symbolic': 0, 'sequence': 0}
+  counts = {'symbolic': 0, 'made symbolic': 0, 'sequence': 0, 'mixed': 0}
+  seen_headers = set()
   for line in reader.stdout:
+    if line.startswith('#CHROM'):
+      # The headers the records made symbolic need, if the vcf lacks them
+      for name in ('END', 'SVTYPE', 'SVLEN'):
+        if name not in seen_headers:
+          symbolic.stdin.write(symbolic_headers[name] + '\n')
+      for header in symbolic_headers['ALT']:
+        if header.split(',')[0] not in seen_headers:
+          symbolic.stdin.write(header + '\n')
     if line.startswith('#'):
+      if line.startswith('##INFO=<ID='):
+        seen_headers.add(line[len('##INFO=<ID='):].split(',')[0])
+      elif line.startswith('##ALT=<ID='):
+        seen_headers.add(line.split(',')[0])
       symbolic.stdin.write(line)
       contig = contig_header.match(line)
       if contig:
@@ -67,7 +93,12 @@ def main():
     if is_symbolic(fields[4]) or (no_sequence(fields[4]) and has_svtype(fields[7])):
       symbolic.stdin.write(line)
       counts['symbolic'] += 1
+    elif large(fields[3], fields[4]) == 'all':
+      symbolic.stdin.write('\t'.join(make_symbolic(fields)) + '\n')
+      counts['made symbolic'] += 1
     else:
+      if large(fields[3], fields[4]) == 'some':
+        counts['mixed'] += 1
       info = [field for field in fields[7].split(';') if field.split('=')[0] not in removed_fields]
       fields[7] = ';'.join(info) if info else '.'
       fields[0] = rename(fields[0])
@@ -85,7 +116,10 @@ def main():
     if subprocess.run([args.bcftools, 'index', '-t', '-f', path]).returncode != 0:
       print('ERROR: failed to index ', path, sep = '')
       sys.exit(1)
-  print('SV / CNV records: ', counts['symbolic'], ' symbolic or breakend (SV upload), ', counts['sequence'], ' with sequence alleles (short variant upload)', sep = '')
+  print('SV / CNV records: ', counts['symbolic'], ' symbolic or breakend, and ', counts['made symbolic'], ' with sequence alleles changing the length by ', keys.sv_min_length,
+        ' bp or more, written symbolic (SV upload); ', counts['sequence'], ' with sequence alleles (short variant upload)', sep = '')
+  if counts['mixed']:
+    print('WARNING: ', counts['mixed'], ' records have several ALTs, some ', keys.sv_min_length, ' bp or more: uploaded as short variants, with their sequence', sep = '')
 
 # A symbolic, breakend or missing ALT (any of a record's ALTs)
 def is_symbolic(alts):
@@ -94,6 +128,39 @@ def is_symbolic(alts):
 # Every ALT allele of a record is only Ns (its REF may be partly reference sequence)
 def no_sequence(alts):
   return all(keys.unknown_sequence(alt) for alt in alts.split(','))
+
+# Whether a sequence allele record is an SV to write symbolic: 'all' for one ALT changing the length by
+# keys.sv_min_length or more; 'some' for a record with several ALTs, any that long (left a sequence record: written
+# symbolic, its ALTs could become the same allele twice); else ''
+def large(ref, alts):
+  changes = [keys.length_change(ref, alt) >= keys.sv_min_length for alt in alts.split(',')]
+  if not any(changes):
+    return ''
+
+  return 'all' if len(changes) == 1 else 'some'
+
+# A sequence allele SV record (one ALT) as a symbolic one: REF its first base, ALT <SVTYPE>, and END, SVTYPE and
+# SVLEN (from the alleles where the record lacks them)
+def make_symbolic(fields):
+  ref, alts = fields[3], fields[4].split(',')
+  info = [field for field in fields[7].split(';') if field and field != '.']
+  values = {field.split('=')[0]: field.split('=', 1)[1] for field in info if '=' in field}
+  svtype = values.get('SVTYPE')
+  if svtype not in symbolic_types:
+    svtype = 'DEL' if len(ref) > len(alts[0]) else 'INS'
+  added = []
+  if 'END' not in values:
+    added.append('END=' + str(int(fields[1]) + len(ref) - 1))
+  if 'SVTYPE' not in values:
+    added.append('SVTYPE=' + svtype)
+  if 'SVLEN' not in values:
+    added.append('SVLEN=' + str(len(alts[0]) - len(ref)))
+  symbolic = list(fields)
+  symbolic[3] = ref[0]
+  symbolic[4] = '<' + svtype + '>'
+  symbolic[7] = ';'.join(info + added) or '.'
+
+  return symbolic
 
 def has_svtype(info):
   return any(field.startswith('SVTYPE=') for field in info.split(';'))
